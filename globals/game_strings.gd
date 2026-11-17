@@ -73,9 +73,15 @@ func get_choice_summary(choice, card_name_source : String):
 					effect_summary.min_value = "your Total Power"
 				elif str(effect_summary.min_value) == "-1":
 					effect_summary.min_value = "any number"
-				summary_text += get_effect_type_heading(effect_summary.effect) + str(effect_summary.min_value)
+				if get_effect_type_heading(effect_summary.effect).begins_with("MISSING"):
+					summary_text += get_effect_type_text(effect_summary.effect, card_name_source) # (no short heading: its full text)
+				else:
+					summary_text += get_effect_type_heading(effect_summary.effect) + str(effect_summary.min_value)
 			else:
-				summary_text += get_effect_type_heading(effect_summary.effect) + str(effect_summary.min_value) + "-" + str(effect_summary.max_value)
+				if get_effect_type_heading(effect_summary.effect).begins_with("MISSING"):
+					summary_text += get_effect_type_text(effect_summary.effect, card_name_source)
+				else:
+					summary_text += get_effect_type_heading(effect_summary.effect) + str(effect_summary.min_value) + "-" + str(effect_summary.max_value)
 		else:
 			# No amount, so just use the full effect text
 			summary_text += get_effect_type_text(effect_summary.effect, card_name_source)
@@ -1090,6 +1096,8 @@ func get_effect_type_text(effect, card_name_source : String = "", char_effect_pa
 			var amount_string = "a card"
 			if effect.get("max_amount", 1) > 1:
 				amount_string = "%s-%s card(s)" % [effect.get("min_amount", 1), effect.get("max_amount", 1)]
+			elif effect.get("min_amount", 1) == 0:
+				amount_string = "up to 1 card"
 			effect_str += "Add %s from hand to %s%s" % [amount_string, destination, last_cards_req]
 		StrikeEffects.GenerateFreeForce:
 			effect_str += "Generate %s force for free" % effect['amount']
@@ -1888,9 +1896,107 @@ func get_effect_type_text(effect, card_name_source : String = "", char_effect_pa
 			effect_str += "You may seal 3 cards from your discard pile to generate 1 Gauge"
 		StrikeEffects.MinatoOutrunThePast:
 			effect_str += "Seal up to 4 cards from your discard or gauge; draw 1 for every 2 sealed"
+		# (Phone boost box: effects that had no text yet.)
+		StrikeEffects.ReadingNormal:
+			effect_str += "Name a Normal; if the opponent has it, they must strike with it"
+		StrikeEffects.ChooseCardsFromTopDeck:
+			var look_n = effect.get('look_amount', 1)
+			var acts : Array = []
+			for a in effect.get('action_choices', []):
+				acts.append(_topdeck_action_word(str(a)))
+			var where_rest := ""
+			match str(effect.get('destination_unchosen', "")):
+				"discard":
+					where_rest = "; discard the rest"
+				"deck_bottom", "bottomdeck":
+					where_rest = "; the rest go to the bottom of your deck"
+			var look_str := "Look at the top %s card(s) of your deck" % str(look_n)
+			if int(look_n) >= 20:
+				look_str = "Search your deck"
+			effect_str += "%s: %s%s" % [look_str, " or ".join(acts) if not acts.is_empty() else "choose one", where_rest]
+		StrikeEffects.ZeroVector:
+			effect_str += "Name a card: it is invalid for both players"
+		StrikeEffects.SealHand:
+			effect_str += "Seal your hand"
+		StrikeEffects.OpponentDiscardNormalsOrReveal:
+			effect_str += "Opponent discards %s Normals or reveals their hand" % str(effect.get('amount', 1))
+		StrikeEffects.SetEndOfTurnBoostDelay:
+			effect_str += "(Its end of turn effect waits until your next turn)"
+		StrikeEffects.DiscardTo:
+			if effect.get('for_other_player', false):
+				effect_str += "Opponent discards down to %s card(s) in hand" % str(effect.get('amount', 0))
+			else:
+				effect_str += "Discard down to %s card(s) in hand" % str(effect.get('amount', 0))
+		StrikeEffects.GenerateFreeForceCcOnly:
+			effect_str += "Change Cards: +%s Force" % str(effect.get('amount', 1))
+		StrikeEffects.ShuffleDeck:
+			effect_str += "Shuffle your deck"
+		StrikeEffects.BottomdeckFromHand:
+			var per_txt := ""
+			if effect.get('per_card_effect') != null:
+				per_txt = ". For each, %s" % get_effect_text(effect['per_card_effect'], false, true, true, card_name_source)
+			effect_str += "Put any number of cards from hand on the bottom of your deck%s" % per_txt
+		StrikeEffects.DiscardHand:
+			effect_str += "Discard your hand"
+		StrikeEffects.RemoveForceCostsReducedPassive:
+			effect_str += "Force cost reduction ends"
+		StrikeEffects.AddBoostToGaugeOnMove:
+			effect_str += "When you move, add this to your Gauge"
+		StrikeEffects.AddRecursiveChoiceForOpponent:
+			effect_str += "Opponent may add cards from hand to Gauge, one at a time"
+		StrikeEffects.EnableBoostFromGauge:
+			effect_str += "You may boost from your Gauge"
+		StrikeEffects.DrawOrDiscardTo:
+			effect_str += "Draw or discard until you have %s cards in hand" % str(effect.get('amount', 0))
+		StrikeEffects.SidestepTransparentFoe:
+			effect_str += "Name a card: it will not hit this strike"
+		StrikeEffects.ShuffleDiscardInPlace:
+			effect_str += "Shuffle your discard pile"
+		StrikeEffects.ShuffleIntoDeckFromHand:
+			var lo = effect.get('min_amount', 1)
+			var hi = effect.get('max_amount', lo)
+			var n_str := str(lo) if str(lo) == str(hi) else "%s-%s" % [str(lo), str(hi)]
+			effect_str += "Shuffle %s card(s) from hand into your deck" % n_str
+		StrikeEffects.MoveToLightningrods:
+			effect_str += "Move to a space with a Lightning Rod"
+		StrikeEffects.ReturnAllCopiesOfTopDiscardToHand:
+			effect_str += "Return all copies of the top card of your discard pile to your hand"
+		StrikeEffects.BoostAppliesIfOnBuddy:
+			effect_str += "(Applies while on your buddy's space)"
+		StrikeEffects.SwitchSpacesWithBuddy:
+			effect_str += "Switch spaces with %s" % str(effect.get('condition_detail', "your buddy"))
+		StrikeEffects.StrikeEffectAfterOpponentSets:
+			effect_str += "Strike; after the opponent sets: %s" % get_effect_text(effect['after_set_effect'], false, true, true, card_name_source)
+		StrikeEffects.StrikeEffectAfterSetting:
+			effect_str += "Strike; after setting: %s" % get_effect_text(effect['after_set_effect'], false, true, true, card_name_source)
+		StrikeEffects.IncreaseGaugeSpentBeforeStrike:
+			effect_str += "Counts as 1 more Gauge spent before the strike"
+		StrikeEffects.PlayBoostWithCardsUnder:
+			effect_str += "Cards are placed under this boost"
+		StrikeEffects.DrawCardsUnderBoostAndRemove:
+			effect_str += "Add the cards under this boost to your hand"
+		StrikeEffects.StrikeFromGauge:
+			effect_str += "Strike from your Gauge"
+		StrikeEffects.DrawForCardInHand:
+			effect_str += "Draw 1 for each card in hand, then discard that many"
+		StrikeEffects.NameRange:
+			effect_str += "Name a Range: the opponent discards a card with it, or reveals their hand"
 		_:
 			effect_str += "MISSING EFFECT"
 	return effect_str
+
+func _topdeck_action_word(a : String) -> String:
+	match a:
+		"add_to_sealed": return "seal one"
+		"add_to_gauge": return "add one to Gauge"
+		"add_to_overdrive": return "add one to Overdrive"
+		"add_to_hand": return "add one to hand"
+		"add_to_topdeck_under": return "put one 2nd from the top"
+		"add_to_topdeck_under_2": return "put one 3rd from the top"
+		"boost": return "boost one"
+		"strike": return "strike with one"
+		"discard": return "discard one"
+	return a.replace("_", " ")
 
 func get_effect_text(effect, short = false, skip_timing = false, skip_condition = false, card_name_source : String = "", char_effect_panel : bool = false):
 	if not card_name_source:
@@ -1966,8 +2072,15 @@ func get_on_exceed_text(on_exceed_ability):
 			return "When you Exceed: Strike\n"
 		StrikeEffects.Draw:
 			return "When you Exceed: Draw %s" % on_exceed_ability['amount'] + "\n"
+		StrikeEffects.Pass:
+			return "" # nothing happens when exceeding
 		_:
-			return "MISSING_EXCEED_EFFECT\n"
+			# Any other effect: its usual rules text. (Effects whose text isn't written yet
+			# keep the placeholder.)
+			var generic : String = str(get_effect_text(on_exceed_ability, false, true, true, "", false)).strip_edges()
+			if generic == "" or "MISSING" in generic:
+				return "MISSING_EXCEED_EFFECT\n"
+			return "When you Exceed: %s\n" % generic
 
 func get_boost_text(effects):
 	return get_effects_text(effects)
