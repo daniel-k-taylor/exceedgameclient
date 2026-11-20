@@ -349,6 +349,8 @@ var buddy_locations : Array[int]
 var buddy_id_to_index : Dictionary
 var do_not_cleanup_buddy_this_turn : bool
 var cannot_move : bool
+# Ids of the cards currently preventing this player from moving.
+var block_move_source_ids : Array
 var cannot_advance_or_close : bool
 var cannot_move_past_opponent : bool
 var cannot_move_past_opponent_buddy_id : Variant
@@ -527,6 +529,7 @@ func _init(id, player_name, parent_ref, card_db_ref, chosen_deck, card_start_id)
 	buddy_id_to_index = {}
 	do_not_cleanup_buddy_this_turn = false
 	cannot_move = false
+	block_move_source_ids = []
 	cannot_advance_or_close = false
 	cannot_move_past_opponent = false
 	cannot_move_past_opponent_buddy_id = null
@@ -1591,6 +1594,13 @@ func get_face_attack_card():
 			return card
 		return card
 	return null
+
+func get_deck_image_atlas_for(card_definition_id : String) -> Dictionary:
+	var image_resources = deck_def.get("image_resources", {})
+	var key = card_definition_id
+	if exceeded and image_resources.has(card_definition_id + "_exceeded"):
+		key = card_definition_id + "_exceeded"
+	return image_resources.get(key, {})
 
 func is_buddy_in_play(buddy_id : String = ""):
 	if not buddy_id:

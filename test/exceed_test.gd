@@ -224,7 +224,10 @@ func validate_discard(player, amount, id):
 		"Didn't find card %s in discard." % id)
 
 func process_decisions(player, strike_state, decisions):
+	# The strike may already be over (e.g. Unknown Khadath ends it early) while a
+	# non-strike decision is pending; leave that to process_remaining_decisions.
 	while game_logic.game_state == Enums.GameState.GameState_PlayerDecision and \
+			game_logic.active_strike != null and \
 			game_logic.active_strike.strike_state == strike_state and \
 			game_logic.decision_info.player == player.my_id:
 		var content = decisions.pop_front()

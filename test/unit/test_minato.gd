@@ -445,6 +445,32 @@ func test_outrun_the_past_defender_triggers_before_setting_response():
 	assert_true(game_logic.do_choose_from_discard(player2, []))
 	assert_true(game_logic.do_strike(player2, response_id, false, -1))
 
+func test_outrun_the_past_on_defense_does_not_repeat_initiator_set_effects():
+	game_logic.teardown()
+	game_logic.free()
+	default_game_setup("carlswangee")
+	position_players(player1, 3, player2, 5)
+	# Exceeded Carl Swangee's UA gives +2 Power when he sets an attack.
+	player2.exceeded = true
+	game_logic.active_turn_player = player2.my_id
+	add_transform(player1, "minato_flight_13")
+	spawn_card_to_zone(player1, "standard_normal_cross", "discard")
+	var carl_attack_id = give_player_specific_card(player2, "standard_normal_sweep")
+	var minato_response_id = give_player_specific_card(player1, "standard_normal_block")
+
+	assert_true(game_logic.do_strike(player2, carl_attack_id, false, -1))
+	assert_eq(game_logic.decision_info.player, player1.my_id)
+	assert_eq(game_logic.decision_info.source, "outrun_seal")
+	assert_true(game_logic.do_choose_from_discard(player1, []))
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_Strike_Opponent_Response)
+	assert_true(game_logic.do_strike(player1, minato_response_id, false, -1))
+
+	var powerups = 0
+	for event in game_logic.get_latest_events():
+		if event.event_type == Enums.EventType.EventType_Strike_PowerUp and event.event_player == player2.my_id and event.number == 2:
+			powerups += 1
+	assert_eq(powerups, 1)
+
 func test_one_more_ride_returns_sealed_instead_of_end_draw():
 	var sealed_id = spawn_card_to_zone(player1, "standard_normal_sweep", "sealed")
 	var boost_id = give_player_specific_card(player1, "minato_cabstand")

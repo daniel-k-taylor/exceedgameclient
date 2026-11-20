@@ -248,6 +248,19 @@ func test_pooky_stunned_draw_not_offered_when_not_exceeded():
 
 	assert_eq(player1.hand.size(), hand_before)
 
+func test_pooky_exceeded_stunned_lethal_hit_ends_the_game():
+	# The pending stun-draw choice must not keep a lethally damaged Pooky alive.
+	position_players(player1, 3, player2, 4)
+	player1.exceeded = true
+	player1.life = 3
+
+	execute_strike(player1, player2, "standard_normal_block", "standard_normal_sweep", false, false, [[]], [])
+
+	assert_true(player1.life <= 0)
+	assert_true(game_logic.game_over)
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_GameOver)
+	assert_eq(game_logic.game_over_winning_player, player2)
+
 func test_pooky_drunken_fury_boost_enters_strike():
 	# Drunken Fury transform: first immediate boost each turn, may pay 1 force to strike.
 	add_transform(player1, "pooky_drunkenrampage")

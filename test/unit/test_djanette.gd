@@ -36,6 +36,22 @@ func test_djanette_spellcircle_strike_circlecard():
 	advance_turn(player1)
 
 
+func test_djanette_blackdeath_diabolic_cancel_ends_turn():
+	player1.exceed()
+	position_players(player1, 1, player2, 7)
+	add_transform(player1, "djanette_blackdeath")
+	var aura_card = give_player_specific_card(player1, "standard_normal_grasp")
+
+	assert_true(game_logic.do_character_action(player1, [], 0))
+	assert_true(game_logic.do_relocate_card_from_hand(player1, [aura_card]))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	# Declining the force payment after the action has resolved must not refund the action.
+	assert_true(game_logic.do_force_for_effect(player1, [], false, true))
+
+	assert_eq(game_logic.active_turn_player, player2.my_id)
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_PickAction)
+
+
 func test_djanette_spellcircle_p2_stirkes_circlecard():
 	position_players(player1, 1, player2, 7)
 	var spellcard = give_player_specific_card(player1, "djanette_affliction")

@@ -235,6 +235,213 @@ func test_compulsive_purification_no_force():
 	assert_true(game_logic.do_force_for_effect(player1, [], false))
 	advance_turn(player1)
 
+func test_compulsive_purification_negates_testament_attack_boost_before_effect():
+	default_game_setup("testament")
+	position_players(player1, 4, player2, 6)
+	add_transform(player1, "geoffrey_inquisition")
+	var force1 = give_player_specific_card(player1, "standard_normal_sweep")
+	var force2 = give_player_specific_card(player1, "standard_normal_cross")
+	var diver_id = give_player_specific_card(player2, "testament_unholydiver")
+	var focus_id = give_player_specific_card(player1, "standard_normal_focus")
+	advance_turn(player1)
+
+	assert_true(game_logic.do_strike(player2, diver_id, false, -1))
+	assert_true(game_logic.do_strike(player1, focus_id, false, -1))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_EffectChoice)
+	assert_eq(game_logic.decision_info.player, player2.my_id)
+	assert_true(game_logic.do_choice(player2, 0))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_eq(game_logic.decision_info.player, player1.my_id)
+	assert_true(game_logic.do_force_for_effect(player1, [force1, force2], false))
+
+	assert_true(player2.is_card_in_discards(diver_id))
+	assert_false(player2.is_card_in_continuous_boosts(diver_id))
+	# The negated boost's movement must not resolve.
+	assert_eq(player2.arena_location, 6)
+	assert_null(game_logic.active_boost)
+	assert_null(game_logic.active_strike)
+
+func test_compulsive_purification_declined_allows_testament_attack_boost():
+	default_game_setup("testament")
+	position_players(player1, 4, player2, 6)
+	add_transform(player1, "geoffrey_inquisition")
+	var diver_id = give_player_specific_card(player2, "testament_unholydiver")
+	var focus_id = give_player_specific_card(player1, "standard_normal_focus")
+	advance_turn(player1)
+
+	assert_true(game_logic.do_strike(player2, diver_id, false, -1))
+	assert_true(game_logic.do_strike(player1, focus_id, false, -1))
+	assert_true(game_logic.do_choice(player2, 0))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_true(game_logic.do_force_for_effect(player1, [], false, true))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_EffectChoice)
+	assert_eq(game_logic.decision_info.player, player2.my_id)
+	assert_true(game_logic.do_choice(player2, 0))
+
+	assert_true(player2.is_card_in_continuous_boosts(diver_id))
+	assert_eq(player2.arena_location, 5)
+	assert_null(game_logic.active_boost)
+	assert_null(game_logic.active_strike)
+
+func test_compulsive_purification_negates_gulbjarn_attack_boost_before_passive():
+	default_game_setup("gulbjarn")
+	position_players(player1, 4, player2, 5)
+	add_transform(player1, "geoffrey_inquisition")
+	var force1 = give_player_specific_card(player1, "standard_normal_sweep")
+	var force2 = give_player_specific_card(player1, "standard_normal_cross")
+	var gauge_ids = give_gauge(player2, 3)
+	var frenzy_id = give_player_specific_card(player2, "gulbjarn_feralfrenzy")
+	var focus_id = give_player_specific_card(player1, "standard_normal_focus")
+	advance_turn(player1)
+
+	assert_true(game_logic.do_strike(player2, frenzy_id, false, -1))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_GaugeForEffect)
+	assert_true(game_logic.do_gauge_for_effect(player2, []))
+	assert_true(game_logic.do_strike(player1, focus_id, false, -1))
+	assert_true(game_logic.do_pay_strike_cost(player2, gauge_ids, false, true))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_true(game_logic.do_force_for_effect(player1, [force1, force2], false))
+
+	assert_true(player2.is_card_in_discards(frenzy_id))
+	assert_false(player2.is_card_in_continuous_boosts(frenzy_id))
+	assert_eq(player2.cannot_draw, 0)
+	assert_null(game_logic.active_boost)
+	assert_null(game_logic.active_strike)
+
+func test_compulsive_purification_counters_platinum_overdrive_boost():
+	default_game_setup("platinum")
+	add_transform(player1, "geoffrey_inquisition")
+	advance_turn(player1)
+	var grasp_id = give_player_specific_card(player2, "standard_normal_grasp")
+	var dive_id = give_player_specific_card(player2, "standard_normal_dive")
+	var spike_id = give_player_specific_card(player2, "standard_normal_spike")
+	player2.move_card_from_hand_to_gauge(grasp_id)
+	player2.move_card_from_hand_to_gauge(dive_id)
+	player2.move_card_from_hand_to_gauge(spike_id)
+	var overdrive_cards = [grasp_id, dive_id, spike_id]
+	var force1 = give_player_specific_card(player1, "standard_normal_sweep")
+	var force2 = give_player_specific_card(player1, "standard_normal_cross")
+
+	assert_true(game_logic.do_exceed(player2, overdrive_cards))
+	advance_turn(player1)
+	assert_true(game_logic.do_choose_from_discard(player2, [overdrive_cards[0]]))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_eq(game_logic.decision_info.player, player1.my_id)
+	assert_true(game_logic.do_force_for_effect(player1, [force1, force2], false))
+
+	assert_true(player2.is_card_in_discards(overdrive_cards[0]))
+	assert_false(player2.is_card_in_continuous_boosts(overdrive_cards[0]))
+	# The overdrive must finish and the turn continue normally.
+	assert_false(game_logic.active_overdrive)
+	assert_null(game_logic.active_boost)
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_PickAction)
+	assert_eq(game_logic.get_active_player(), player2.my_id)
+	advance_turn(player2)
+
+func test_compulsive_purification_declined_platinum_overdrive_boost():
+	default_game_setup("platinum")
+	add_transform(player1, "geoffrey_inquisition")
+	advance_turn(player1)
+	var grasp_id = give_player_specific_card(player2, "standard_normal_grasp")
+	var dive_id = give_player_specific_card(player2, "standard_normal_dive")
+	var spike_id = give_player_specific_card(player2, "standard_normal_spike")
+	player2.move_card_from_hand_to_gauge(grasp_id)
+	player2.move_card_from_hand_to_gauge(dive_id)
+	player2.move_card_from_hand_to_gauge(spike_id)
+	var overdrive_cards = [grasp_id, dive_id, spike_id]
+	give_player_specific_card(player1, "standard_normal_sweep")
+
+	assert_true(game_logic.do_exceed(player2, overdrive_cards))
+	advance_turn(player1)
+	assert_true(game_logic.do_choose_from_discard(player2, [overdrive_cards[0]]))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_true(game_logic.do_force_for_effect(player1, [], false, true))
+
+	assert_true(player2.is_card_in_continuous_boosts(overdrive_cards[0]))
+	assert_false(game_logic.active_overdrive)
+	assert_null(game_logic.active_boost)
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_PickAction)
+	assert_eq(game_logic.get_active_player(), player2.my_id)
+	advance_turn(player2)
+
+func test_compulsive_purification_negated_mid_strike_boost_adds_no_effects():
+	# Faust's What Could This Be? boosts Thrust ("both players before: advance 1")
+	# mid-strike. Once negated, Thrust must not add its before effect to the strike.
+	default_game_setup("faust")
+	position_players(player1, 3, player2, 6)
+	add_transform(player1, "geoffrey_inquisition")
+	advance_turn(player1)
+	var f1 = give_player_specific_card(player1, "standard_normal_sweep")
+	var f2 = give_player_specific_card(player1, "standard_normal_cross")
+	var block_id = give_player_specific_card(player1, "standard_normal_block")
+	var gauge = give_gauge(player2, 2)
+	var thrust2 = set_player_topdeck(player2, "faust_thrust")
+	var thrust1 = set_player_topdeck(player2, "faust_thrust")
+	var ultra_id = give_player_specific_card(player2, "faust_whatcouldthisbe")
+
+	assert_true(game_logic.do_strike(player2, ultra_id, false, -1))
+	assert_true(game_logic.do_strike(player1, block_id, false, -1))
+	assert_true(game_logic.do_pay_strike_cost(player2, gauge, false))
+	# First Thrust: negate it.
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_eq(game_logic.decision_info.player, player1.my_id)
+	assert_true(game_logic.do_force_for_effect(player1, [f1, f2], false))
+	assert_true(player2.is_card_in_discards(thrust1))
+	# Second Thrust: let it resolve.
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_true(game_logic.do_force_for_effect(player1, [], false, true))
+	assert_true(player2.is_card_in_continuous_boosts(thrust2))
+	# Only the un-negated Thrust's advance happens.
+	assert_eq(player2.arena_location, 5)
+
+func test_compulsive_purification_does_not_trigger_on_king_decree_boosts():
+	default_game_setup("king")
+	position_players(player1, 4, player2, 6)
+	add_transform(player1, "geoffrey_inquisition")
+	advance_turn(player1)
+
+	var decree_id = -1
+	for card in player2.set_aside_cards:
+		if card.definition["id"] == "king_decree_kinglystrut":
+			decree_id = card.id
+			break
+	assert_ne(decree_id, -1)
+
+	assert_true(game_logic.do_boost(player2, decree_id, [player2.hand[0].id, player2.hand[1].id, player2.hand[2].id]))
+	assert_ne(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	# Kingly Strut's own close choice comes straight away, with no counter decision first.
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_EffectChoice)
+	assert_eq(game_logic.decision_info.player, player2.my_id)
+	assert_true(game_logic.do_choice(player2, 0))
+	assert_true(player2.is_card_in_continuous_boosts(decree_id))
+
+func test_negated_faust_boost_does_not_advance():
+	# Faust's Thrust boost is "both players before: advance 1". Once negated it
+	# must not inject that effect into the next strike.
+	position_players(player1, 4, player2, 6)
+	add_transform(player1, "geoffrey_inquisition")
+	advance_turn(player1)
+	var f1 = give_player_specific_card(player1, "standard_normal_sweep")
+	var f2 = give_player_specific_card(player1, "standard_normal_cross")
+	var boost_id = give_player_specific_card(player2, "faust_thrust")
+
+	assert_true(game_logic.do_boost(player2, boost_id, []))
+	assert_true(game_logic.do_force_for_effect(player1, [f1, f2], false))
+	assert_null(game_logic.active_boost)
+	assert_true(player2.is_card_in_discards(boost_id))
+	assert_false(player2.is_card_in_continuous_boosts(boost_id))
+	var events = game_logic.get_latest_events()
+	validate_not_has_event(events, Enums.EventType.EventType_Boost_Continuous_Added, player2)
+	validate_positions(player1, 4, player2, 6)
+	assert_eq(game_logic.get_active_player(), player1.my_id)
+	advance_turn(player1)
+
+	execute_strike(player2, player1, "standard_normal_grasp", "standard_normal_spike",
+			false, false, [], [], false, "", "", false, false)
+	assert_eq(player2.arena_location, 6)
+	assert_eq(player1.arena_location, 4)
+	assert_null(game_logic.active_strike)
+
 ## ===== SACRAMENT OF BLADES: R2-6 P3 S3 A0 G4 =====
 ## Hit: gain 2 life. Transform "Ministry of Saints"
 

@@ -210,6 +210,14 @@ func test_is_spiraling_match_cross_season_rules():
 	assert_true(game_logic._is_spiraling_match("umina_shadow_chorus", shadow_card),
 		"Non-normal matching should use exact definition id")
 
+	# A normal must not match a same-speed special (e.g. Grasp vs Terror Whispers).
+	var terror_card = card_db.get_card(give_player_specific_card(player1, "umina_terror_whispers"))
+	var grasp_card = card_db.get_card(give_player_specific_card(player1, "standard_normal_grasp"))
+	assert_false(game_logic._is_spiraling_match("umina_terror_whispers", grasp_card),
+		"Normal must not speed-match a special, even at the same speed")
+	assert_true(game_logic._is_spiraling_match("umina_terror_whispers", terror_card),
+		"Special-vs-special should still match by exact id")
+
 
 # ===== v2.7: Unknown Khadath swallow/cleanup behavior =====
 
@@ -302,3 +310,105 @@ func test_unknown_khadath_still_ends_the_strike_against_a_face_attack():
 			beast_returned = true
 	assert_true(beast_returned,
 		"The Beast Within should return to Galdred's set aside zone")
+
+func test_whispers_in_the_dark_stops_for_reading_normal_naming():
+	position_players(player1, 3, player2, 5)
+	put_in_dreamlands(player1, "standard_normal_focus")
+	var shadow_id = give_player_specific_card(player1, "umina_shadow_chorus")
+	assert_true(game_logic.do_boost(player1, shadow_id))
+
+	# Focus's boost asks to name a normal; the queued strike must wait for it.
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_PlayerDecision)
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ReadingNormal)
+	assert_eq(game_logic.decision_info.player, player1.my_id)
+
+	assert_true(game_logic.do_boost_name_card_choice_effect(player1, player1.set_aside_cards[0].id))
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_WaitForStrike)
+
+func test_shadow_copy_of_transform_card_cannot_transform():
+	position_players(player1, 4, player2, 5)
+	put_in_dreamlands(player1, "galdred_witheringtoxin")
+	var shadow_id = give_player_specific_card(player1, "umina_shadow_chorus")
+	# No transform choice should be offered for the copy.
+	execute_strike(player1, player2, shadow_id, "standard_normal_focus",
+		false, false,
+		[], [])
+	assert_null(find_card_by_instance_id(player1, shadow_id, [player1.transforms]),
+		"a Shadow Chorus copy must not be transformed")
+	var shadow_card = find_card_by_instance_id(player1, shadow_id, [player1.gauge, player1.discards])
+	assert_not_null(shadow_card)
+	assert_eq(shadow_card.definition.get("id"), "umina_shadow_chorus",
+		"the copy should be restored to Shadow Chorus when it leaves play")
+
+func test_real_transform_card_can_still_transform():
+	position_players(player1, 4, player2, 5)
+	var toxin_id = give_player_specific_card(player1, "galdred_witheringtoxin")
+	execute_strike(player1, player2, toxin_id, "standard_normal_focus",
+		false, false,
+		[0], [])
+	assert_not_null(find_card_by_instance_id(player1, toxin_id, [player1.transforms]))
+
+func test_slipping_away_resolves_before_end_of_turn_when_khadath_ends_strike():
+	position_players(player1, 5, player2, 2)
+	add_transform(player1, "umina_out_of_mind")
+	var p1_gauge = give_gauge(player1, 3)
+	var pay_card = give_player_specific_card(player1, "standard_normal_block")
+
+	var pos_before = player1.arena_location
+	# Khadath gauge cost, then Slipping Away's force payment, then move direction.
+	execute_strike(player1, player2, "umina_unknown_khadath", "standard_normal_assault",
+		false, false, [p1_gauge, [pay_card], 0], [])
+
+	assert_true(has_def_in_zone(player1, "standard_normal_assault", player1.set_aside_cards))
+	assert_eq(player1.arena_location, pos_before - 1)
+	assert_eq(game_logic.queued_effect_chain["effect"], null,
+		"the queued Slipping Away move should not linger past the turn")
+
+func test_slipping_away_resolves_at_begin_turn_put():
+	player1.exceeded = true
+	position_players(player1, 5, player2, 2)
+	add_transform(player1, "umina_out_of_mind")
+	var top_id = set_player_topdeck(player1, "standard_normal_spike")
+
+	game_logic.handle_strike_effect(-1, {
+		"effect_type": "umina_begin_turn_dreamlands_put",
+		"card_id": top_id
+	}, player1)
+	assert_true(game_logic.queued_effect_chain["effect"] != null)
+
+	game_logic.continue_begin_turn()
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_PlayerDecision)
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForEffect)
+	assert_eq(game_logic.decision_info.player, player1.my_id)
+
+func test_defending_from_dreamlands_does_not_make_next_strike_face_up():
+	position_players(player1, 3, player2, 7)
+	put_in_dreamlands(player1, "standard_normal_sweep")
+	var dreamlands_id = player1.set_aside_cards[0].id
+	advance_turn(player1)
+	execute_strike(player2, player1, "standard_normal_assault", dreamlands_id,
+		false, false,
+		[], [])
+	assert_eq(game_logic.active_turn_player, player1.my_id)
+
+	# Back on Umina's turn, a strike from hand must stay face-down.
+	var hand_id = give_player_specific_card(player1, "standard_normal_cross")
+	assert_true(game_logic.do_strike(player1, hand_id, false, -1))
+	assert_false(game_logic.active_strike.initiator_set_face_up)
+
+func test_slipping_away_on_defense_belongs_to_umina():
+	# Khadath on defense puts a card into Dreamlands during the opponent's turn;
+	# Slipping Away is still Umina's to pay for and move.
+	position_players(player1, 5, player2, 2)
+	add_transform(player1, "umina_out_of_mind")
+	var p1_gauge = give_gauge(player1, 3)
+	var pay_card = give_player_specific_card(player1, "standard_normal_block")
+	advance_turn(player1)
+	var pos_before = player1.arena_location
+	execute_strike(player2, player1, "uni_normal_cross", "umina_unknown_khadath",
+		false, false,
+		[], [p1_gauge, [pay_card], 0])
+
+	assert_true(player1.is_card_in_discards(pay_card), "Umina should pay for Slipping Away")
+	assert_eq(abs(player1.arena_location - pos_before), 1, "Umina should move 1")
+	assert_eq(game_logic.queued_effect_chain["effect"], null)

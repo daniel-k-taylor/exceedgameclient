@@ -268,3 +268,27 @@ func test_jin_arctic_stunned():
 	execute_strike(player1, player2, "jin_arcticdungeon","standard_normal_assault", [], [], false, false, [], [])
 	validate_positions(player1, 3, player2, 4)
 	validate_life(player1, 26, player2, 30)
+
+func test_jin_block_move_survives_first_boost_leaving_play():
+	position_players(player1, 3, player2, 7)
+	player1.skip_end_of_turn_draw = true
+	player2.skip_end_of_turn_draw = true
+	give_player_specific_card(player1, "jin_dualicestrike", TestCardId1)
+	give_player_specific_card(player1, "jin_dualicestrike", TestCardId2)
+	give_player_specific_card(player1, "standard_normal_assault", TestCardId3)
+	give_player_specific_card(player1, "standard_normal_assault", TestCardId4)
+	assert_true(game_logic.do_boost(player1, TestCardId1, [TestCardId3]))
+	assert_true(player2.cannot_move)
+	advance_turn(player2)
+	assert_true(player1.is_card_in_continuous_boosts(TestCardId1))
+	assert_true(player2.cannot_move)
+
+	# The first boost leaves play at the end of this turn; the second's block remains.
+	assert_true(game_logic.do_boost(player1, TestCardId2, [TestCardId4]))
+	assert_true(player1.is_card_in_gauge(TestCardId1))
+	assert_true(player1.is_card_in_continuous_boosts(TestCardId2))
+	assert_true(player2.cannot_move, "the second boost should still block movement")
+
+	var second_card = game_logic.get_card_database().get_card(TestCardId2)
+	player1.remove_from_continuous_boosts(second_card, "gauge")
+	assert_false(player2.cannot_move, "movement is unblocked once both sources are gone")

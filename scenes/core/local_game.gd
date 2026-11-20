@@ -51,8 +51,10 @@ var game_over : bool = false
 var game_over_winning_player : Player = null
 var active_strike : Strike = null
 var active_character_action : bool = false
+var active_bonus_turn_action : bool = false
 var active_exceed : bool = false
 var active_overdrive : bool = false
+var overdrive_boost_paused : bool = false
 var active_prepare : bool = false
 var active_overdrive_boost_top_discard_on_cleanup : bool = false
 var active_change_cards : bool = false
@@ -537,6 +539,10 @@ class Boost:
 	var parent_boost = null
 	var queued_boosts = []
 	var strike_after_boost_stored_id = null
+	# Set when an attack in play is converted to a boost (boost_this_then_sustain)
+	# and must first give the opponent a chance to counter it.
+	var strike_card_conversion_effect = null
+	var strike_card_conversion_resume_strike = false
 
 
 var player : Player
@@ -706,6 +712,13 @@ func start_end_turn():
 					continue
 				effect['card_id'] = card.id
 				remaining_end_of_turn_effects.append(effect)
+
+	# Resolve anything still queued from the turn (e.g. Umina's Slipping Away after a strike
+	# ended early) before end of turn effects. A decision here resumes via continue_end_turn.
+	if queued_effect_chain["effect"]:
+		do_queued_effects(player_ending_turn)
+		if game_state == Enums.GameState.GameState_PlayerDecision:
+			return
 
 	return continue_end_turn()
 
@@ -903,6 +916,13 @@ func continue_begin_turn():
 			break
 
 	if game_state != Enums.GameState.GameState_PlayerDecision:
+		# Resolve anything queued during start of turn (e.g. Umina's Slipping Away)
+		# before the action phase. A decision here resumes this function afterwards.
+		if queued_effect_chain["effect"]:
+			do_queued_effects(starting_turn_player)
+			if game_state == Enums.GameState.GameState_PlayerDecision:
+				return
+
 		active_start_of_turn_effects = false
 
 		# Transition to the pick action state, the player can now make their action for the turn.
@@ -923,6 +943,7 @@ func continue_begin_turn():
 			# or causes a strike to begin. So execution will resume in do_choice or do_strike as if this
 			# was the appropriate action
 			active_character_action = true
+			active_bonus_turn_action = false
 			set_player_action_processing_state()
 			do_effect_if_condition_met(starting_turn_player, -1, effect, null)
 			# This is not expected to do anything currently, but potentially does some future-proofing.
@@ -1281,18 +1302,7 @@ func continue_setup_strike():
 		else:
 			if _minato_check_defender_outrun():
 				return
-			# Renea's defensive UA begins only after the initiator's card and
-			# all of its set-strike effects have resolved.
-			if active_strike.defender.deck_flag("facedown_boosts_delay_effects") and not active_strike.defender.renea_facedown_revealed:
-				var renea_has_facedown_boost = false
-				for renea_boost in active_strike.defender.continuous_boosts:
-					if renea_boost.definition.get("boost", {}).get("facedown", false):
-						renea_has_facedown_boost = true
-						break
-				if renea_has_facedown_boost:
-					_renea_begin_pre_strike_reveal(active_strike.defender, false, true)
-					return
-			strike_setup_defender_response()
+			_begin_defender_response_after_initiator_set()
 
 	elif active_strike.strike_state == StrikeState.StrikeState_Defender_SetFirst:
 		# Renea (defensive): reveal face-down boosts before defender sets card
@@ -1345,6 +1355,20 @@ func continue_setup_strike():
 			strike_setup_initiator_response()
 		else:
 			begin_resolve_strike()
+
+func _begin_defender_response_after_initiator_set():
+	# Renea's defensive UA begins only after the initiator's card and
+	# all of its set-strike effects have resolved.
+	if active_strike.defender.deck_flag("facedown_boosts_delay_effects") and not active_strike.defender.renea_facedown_revealed:
+		var renea_has_facedown_boost = false
+		for renea_boost in active_strike.defender.continuous_boosts:
+			if renea_boost.definition.get("boost", {}).get("facedown", false):
+				renea_has_facedown_boost = true
+				break
+		if renea_has_facedown_boost:
+			_renea_begin_pre_strike_reveal(active_strike.defender, false, true)
+			return
+	strike_setup_defender_response()
 
 func _minato_check_defender_outrun() -> bool:
 	# Minato's Outrun the Past (Flight 13 transform) triggers on defense, before
@@ -2384,8 +2408,12 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 			var card_definition_id = effect['card_id']
 			var card_def = CardDataManager.get_card(card_definition_id)
 			if card_def:
-				var next_id = randi() % 100000 + 1000000
-				var new_card = GameCard.new(next_id, card_def, performing_player.my_id, {}, 0)
+				# Must use the seeded RNG so both online clients generate the same id.
+				var next_id = get_random_int() % 100000 + 1000000
+				while card_db.id_exists(next_id):
+					next_id += 1
+				var image_atlas = performing_player.get_deck_image_atlas_for(card_definition_id)
+				var new_card = GameCard.new(next_id, card_def, performing_player.my_id, image_atlas, 0)
 				card_db.add_card(new_card)
 				performing_player.add_to_set_aside(new_card)
 				_append_log_full(Enums.LogType.LogType_CardInfo, performing_player, "adds %s to set-aside (Wonderland)." % _log_card_name(new_card.definition['display_name']))
@@ -2627,11 +2655,25 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 			create_event(Enums.EventType.EventType_BecomeWide, performing_player.my_id, 0, "", "Tinker Tank")
 		StrikeEffects.BlockOpponentMove:
 			_append_log_full(Enums.LogType.LogType_Effect, opposing_player, "is prevented from moving.")
+			# Track each source so one leaving play doesn't lift another's block.
+			# Strike-collected boost effects carry their source in effect["card_id"].
+			var block_source_id = effect.get("card_id", card_id)
+			if block_source_id != -1 and block_source_id not in opposing_player.block_move_source_ids:
+				opposing_player.block_move_source_ids.append(block_source_id)
 			opposing_player.cannot_move = true
 			create_event(Enums.EventType.EventType_BlockMovement, opposing_player.my_id, card_id)
 		StrikeEffects.RemoveBlockOpponentMove:
-			_append_log_full(Enums.LogType.LogType_Effect, opposing_player, "is no longer prevented from moving.")
-			opposing_player.cannot_move = false
+			var unblock_ids = []
+			for unblock_id in [card_id, effect.get("card_id", -1)]:
+				if unblock_id != -1:
+					unblock_ids.append(unblock_id)
+			if unblock_ids.is_empty():
+				opposing_player.block_move_source_ids.clear()
+			for unblock_id in unblock_ids:
+				opposing_player.block_move_source_ids.erase(unblock_id)
+			if opposing_player.block_move_source_ids.is_empty():
+				_append_log_full(Enums.LogType.LogType_Effect, opposing_player, "is no longer prevented from moving.")
+				opposing_player.cannot_move = false
 		StrikeEffects.BlockOpponentAdvanceClose:
 			_append_log_full(Enums.LogType.LogType_Effect, opposing_player, "cannot advance or close.")
 			opposing_player.cannot_advance_or_close = true
@@ -2775,19 +2817,20 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 		StrikeEffects.BoostThisThenSustain:
 			# This effect is expected to be mid-strike.
 			assert(active_strike)
-			var card_name = card_db.get_card_name(card_id)
-			performing_player.strike_stat_boosts.move_strike_to_boosts = true
-			if 'dont_sustain' in effect: # Should eventually rename effect to be more general
-				performing_player.strike_stat_boosts.move_strike_to_boosts_sustain = not effect['dont_sustain']
-			var and_sustain_str = ""
-			if performing_player.strike_stat_boosts.move_strike_to_boosts_sustain:
-				and_sustain_str = " and sustains"
-			_append_log_full(Enums.LogType.LogType_Effect, performing_player, "boosts%s %s." % [and_sustain_str, _log_card_name(card_name)])
-			# This removes the attack from play, so it needs to affect stats.
-			handle_strike_attack_immediate_removal(performing_player)
-			if 'boost_effect' in effect:
-				var boost_effect = effect['boost_effect']
-				do_effect_if_condition_met(performing_player, card_id, boost_effect, null)
+			if active_boost == null and len(opposing_player.get_counter_boost_effects()) > 0:
+				# The opponent may counter this boost (e.g. Geoffrey), so resolve it as a boost
+				# for counters first. The conversion finishes in _finish_strike_card_conversion_boost.
+				var conversion_boost = Boost.new()
+				conversion_boost.playing_player = performing_player
+				conversion_boost.card = card_db.get_card(card_id)
+				conversion_boost.strike_card_conversion_effect = effect
+				active_boost = conversion_boost
+				continue_resolve_boost()
+				if active_boost == conversion_boost:
+					# Paused on a counter decision; the strike must resume once it finishes.
+					conversion_boost.strike_card_conversion_resume_strike = true
+			else:
+				_do_boost_this_then_sustain(performing_player, card_id, effect)
 		StrikeEffects.BoostThenSustain:
 			# This effect is expected to be mid-strike.
 			assert(active_strike)
@@ -4899,9 +4942,9 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 			_renea_process_next(performing_player)
 		StrikeEffects.ReneaBriefcaseHit:
 			# Exceed passive hit: put bottom card of opponent's discard with a
-			# continuous/immediate Boost into the briefcase
+			# continuous/immediate Boost into the briefcase. Index 0 is the bottom of the pile.
 			var renea_bh_opp = _get_player(get_other_player(performing_player.my_id))
-			for renea_bh_i in range(renea_bh_opp.discards.size() - 1, -1, -1):
+			for renea_bh_i in range(renea_bh_opp.discards.size()):
 				var renea_bh_card = renea_bh_opp.discards[renea_bh_i]
 				var renea_bh_boost = renea_bh_card.definition.get("boost", {})
 				var renea_bh_bt = renea_bh_boost.get("boost_type", "")
@@ -7395,9 +7438,20 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 				_append_log_full(Enums.LogType.LogType_CardInfo, performing_player, "reveals %s from Dreamlands!" % _log_card_name(card_db.get_card_name(umina_witd_card.id)))
 			var umina_witd_boost = umina_witd_card.definition.get("boost", {})
 			if umina_witd_boost.get("boost_type") == "immediate":
+				var umina_witd_effects = []
 				for umina_witd_ef in umina_witd_boost.get("effects", []):
 					if umina_witd_ef.get("timing") == "immediate":
-						do_effect_if_condition_met(performing_player, umina_witd_card.id, umina_witd_ef, null)
+						umina_witd_effects.append(umina_witd_ef)
+				for umina_witd_idx in range(umina_witd_effects.size()):
+					do_effect_if_condition_met(performing_player, umina_witd_card.id, umina_witd_effects[umina_witd_idx], null)
+					if game_state == Enums.GameState.GameState_PlayerDecision or game_over:
+						# Queue the rest so they resolve after the decision instead of overwriting it.
+						for umina_witd_rest_idx in range(umina_witd_effects.size() - 1, umina_witd_idx, -1):
+							var umina_witd_rest = umina_witd_effects[umina_witd_rest_idx].duplicate()
+							if "card_id" not in umina_witd_rest:
+								umina_witd_rest["card_id"] = umina_witd_card.id
+							add_queued_effect(umina_witd_rest, null, performing_player.my_id)
+						break
 		StrikeEffects.UminaPlaceOpponentAttackToDreamlands:
 			var umina_uk_card = null
 			if active_strike:
@@ -7479,7 +7533,7 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 			var syrus_needed = syrus_target_hand - performing_player.hand.size()
 			if syrus_needed > 0:
 				var syrus_discard_cards = performing_player.discards.duplicate()
-				syrus_discard_cards.shuffle()
+				shuffle_array(syrus_discard_cards)
 				var syrus_to_move = mini(syrus_needed, syrus_discard_cards.size())
 				for syrus_i in range(syrus_to_move):
 					var syrus_card = syrus_discard_cards[syrus_i]
@@ -8115,6 +8169,11 @@ func do_remaining_overdrive(performing_player : Player):
 			change_game_state(Enums.GameState.GameState_PlayerDecision)
 			decision_info.type = Enums.DecisionType.DecisionType_BoostNow
 			do_boost(performing_player, card.id, [])
+			if active_boost:
+				# The boost paused on a decision (e.g. the opponent countering it).
+				# Overdrive cleanup resumes from boost_play_cleanup once it finishes.
+				overdrive_boost_paused = true
+				return
 
 		# Very explicitly don't unset active_overdrive until after do_boost, so boost knows we're in overdrive doing this.
 		# Also, there should be no decisions so we're good to advance the turn.
@@ -8716,6 +8775,7 @@ func _umina_check_slipping_away(performing_player : Player, _card_id : int):
 	for umina_sa_tf in performing_player.transforms:
 		if umina_sa_tf.definition.get("boost", {}).get("display_name") == "Slipping Away":
 			# Queue - fire after current action resolves (avoids nested decision).
+			# It belongs to Umina even if it triggers during the opponent's action.
 			add_queued_effect({
 				"effect_type": StrikeEffects.ForceForEffect,
 				"per_force_effect": null,
@@ -8725,18 +8785,18 @@ func _umina_check_slipping_away(performing_player : Player, _card_id : int):
 					"effect_type": "umina_slipping_away_move",
 					"override_description": "Move 1"
 				}
-			})
+			}, null, performing_player.my_id)
 			_append_log_full(Enums.LogType.LogType_Effect, performing_player, "Slipping Away ready to trigger after current action.")
 			return
 
 # Umina Spiraling Descent: check if card is a copy of the banned Dreamlands card.
-# Normals match by speed (cross-season), others match by exact definition ID.
+# Normals match by speed (cross-season) only against other normals, others match by exact definition ID.
 func _is_spiraling_match(target_def_id : String, check_card : GameCard) -> bool:
 	if check_card == null:
 		return false
 	if check_card.definition.get("type") == "normal":
 		var target_card_def = CardDataManager.get_card(target_def_id)
-		if target_card_def != null:
+		if target_card_def != null and target_card_def.get("type") == "normal":
 			return check_card.definition.get("speed", -1) == target_card_def.get("speed", -1)
 	return check_card.definition.get("id", "") == target_def_id
 
@@ -8835,13 +8895,15 @@ func apply_damage(offense_player : Player, defense_player : Player):
 		on_death(defense_player)
 
 func on_death(performing_player):
+	var decision_pending_before_death = game_state == Enums.GameState.GameState_PlayerDecision
 	if 'on_death' in performing_player.deck_def:
 		do_effect_if_condition_met(performing_player, -1, performing_player.deck_def['on_death'], null)
 	if performing_player.life <= 0:
-		# Defer game over if there's a pending decision that may restore life:
+		# Defer game over if the on_death effect created a pending decision that may restore life:
 		# 1) Player exceeded and is choosing an on_exceed effect (e.g., gain life).
 		# 2) Player is selecting gauge cards to pay the exceed cost on death (not yet exceeded).
-		if game_state == Enums.GameState.GameState_PlayerDecision and \
+		# A decision that was already pending (e.g. an on_stunned choice) cannot save them.
+		if not decision_pending_before_death and game_state == Enums.GameState.GameState_PlayerDecision and \
 				(performing_player.exceeded or \
 				(decision_info.type == Enums.DecisionType.DecisionType_GaugeForEffect and \
 				decision_info.player == performing_player.my_id)):
@@ -9386,6 +9448,11 @@ func strike_add_transform_option(performing_player : Player, card : GameCard):
 	if performing_player.has_card_name_in_zone(card, "transform"):
 		return
 
+	# A Shadow Chorus copy only borrows the Dreamlands card's definition for this
+	# strike; the card itself is not a transform.
+	if performing_player.umina_shadow_chorus_restore.has(card.id):
+		return
+
 	var hit = active_strike.player1_hit
 	if active_strike.get_player(2) == performing_player:
 		hit = active_strike.player2_hit
@@ -9798,6 +9865,38 @@ func begin_resolve_boost(performing_player : Player, card_id : int, additional_b
 	resolving_boost_before_queue = true
 	continue_resolve_boost()
 
+func _do_boost_this_then_sustain(performing_player : Player, card_id : int, effect):
+	var card_name = card_db.get_card_name(card_id)
+	performing_player.strike_stat_boosts.move_strike_to_boosts = true
+	if 'dont_sustain' in effect: # Should eventually rename effect to be more general
+		performing_player.strike_stat_boosts.move_strike_to_boosts_sustain = not effect['dont_sustain']
+	var and_sustain_str = ""
+	if performing_player.strike_stat_boosts.move_strike_to_boosts_sustain:
+		and_sustain_str = " and sustains"
+	_append_log_full(Enums.LogType.LogType_Effect, performing_player, "boosts%s %s." % [and_sustain_str, _log_card_name(card_name)])
+	# This removes the attack from play, so it needs to affect stats.
+	handle_strike_attack_immediate_removal(performing_player)
+	if 'boost_effect' in effect:
+		var boost_effect = effect['boost_effect']
+		do_effect_if_condition_met(performing_player, card_id, boost_effect, null)
+
+func _finish_strike_card_conversion_boost():
+	var conversion_boost = active_boost
+	var performing_player = conversion_boost.playing_player
+	var card = conversion_boost.card
+	active_boost = null
+	change_game_state(Enums.GameState.GameState_Strike_Processing)
+	if conversion_boost.boost_negated:
+		_append_log_full(Enums.LogType.LogType_CardInfo, performing_player, "'s attack %s is discarded instead of being boosted." % _log_card_name(card.definition['display_name']))
+		performing_player.strike_stat_boosts.discard_attack_now = true
+		handle_strike_attack_immediate_removal(performing_player)
+	else:
+		_do_boost_this_then_sustain(performing_player, card.id, conversion_boost.strike_card_conversion_effect)
+
+	if conversion_boost.strike_card_conversion_resume_strike and game_state != Enums.GameState.GameState_PlayerDecision:
+		active_strike.effects_resolved_in_timing += 1
+		continue_resolve_strike()
+
 func continue_resolve_boost():
 	if game_state in [Enums.GameState.GameState_WaitForStrike, Enums.GameState.GameState_Strike_Opponent_Set_First, Enums.GameState.GameState_AutoStrike]:
 		active_boost.strike_after_boost = true
@@ -9814,6 +9913,9 @@ func continue_resolve_boost():
 	var character_effects = active_boost.playing_player.get_on_boost_effects(active_boost.card)
 	var other_player = _get_player(get_other_player(active_boost.playing_player.my_id))
 	var counter_effects = other_player.get_counter_boost_effects()
+	if active_boost.card.definition['boost'].get('cannot_discard', false):
+		# Counters negate (discard) the boost, so boosts that cannot be discarded (e.g. King's decrees) can't be countered.
+		counter_effects = []
 	while true:
 		if game_state in [Enums.GameState.GameState_WaitForStrike, Enums.GameState.GameState_Strike_Opponent_Set_First, Enums.GameState.GameState_AutoStrike]:
 			active_boost.strike_after_boost = true
@@ -9830,8 +9932,13 @@ func continue_resolve_boost():
 					break
 
 				active_boost.counters_resolved += 1
+				# Finish all counters before any boost effect resolves.
+				continue
 			else:
 				active_boost.checked_counter = true
+		if active_boost.strike_card_conversion_effect != null:
+			_finish_strike_card_conversion_boost()
+			return
 		if active_boost.boost_negated and active_boost.effects_resolved < len(effects) + len(character_effects):
 			active_boost.checked_counter = true
 			active_boost.effects_resolved = len(effects) + len(character_effects)
@@ -10139,10 +10246,16 @@ func boost_play_cleanup(performing_player : Player):
 				continue_resolve_strike()
 		else:
 			active_boost = null
-			if not preparing_strike and not active_overdrive:
+			if overdrive_boost_paused:
+				overdrive_boost_paused = false
+				do_remaining_overdrive(performing_player)
+			elif not preparing_strike and not active_overdrive:
 				check_hand_size_advance_turn(performing_player)
 
 func _boost_play_cleanup_update_effects(performing_player : Player):
+	# A negated boost was discarded, so none of its effects join the strike.
+	if active_boost.boost_negated:
+		return
 	# Add this boost's effects to the current effect list if the taming matches.
 	var current_strike_timing = get_current_strike_timing()
 	var is_current_timing_player = true
@@ -10696,6 +10809,7 @@ func do_move(performing_player : Player, card_ids, new_arena_location, use_free_
 	var effects = get_all_effects_for_timing("on_move_action", performing_player, null)
 	add_queued_effects(effects)
 	active_character_action = true
+	active_bonus_turn_action = false
 	if game_state != Enums.GameState.GameState_PlayerDecision:
 		# Some other player action will result in the end turn finishing.
 		set_player_action_processing_state()
@@ -11340,7 +11454,6 @@ func do_strike(
 				elif strike_from_stored_zone:
 					active_strike.defender_set_from_stored_zone = true
 					performing_player.remove_from_set_aside(card_id)
-					active_strike.defender.next_strike_faceup = true
 					_append_log_full(Enums.LogType.LogType_Strike, performing_player, "sets their attack from %s!" % strike_from_stored_zone_name)
 				else:
 					performing_player.remove_card_from_hand(card_id, false, true)
@@ -11526,7 +11639,7 @@ func do_force_for_armor(performing_player : Player, card_ids : Array, use_free_f
 		else:
 			_append_log_full(Enums.LogType.LogType_CardInfo, performing_player, "discards cards as force for armor: %s." % _log_card_name(card_names))
 		var armor_per_force = decision_info.amount
-		performing_player.discard(card_ids)
+		performing_player.discard(card_ids, 0, true)
 		handle_strike_effect(decision_info.choice_card_id, {'effect_type': StrikeEffects.Armorup, 'amount': force_generated * armor_per_force}, performing_player)
 	continue_resolve_strike()
 	return true
@@ -11815,7 +11928,7 @@ func continue_player_action_resolution(performing_player : Player):
 				continue_end_turn()
 			elif active_start_of_turn_effects:
 				continue_begin_turn()
-			elif active_overdrive:
+			elif active_overdrive and not overdrive_boost_paused:
 				do_remaining_overdrive(performing_player)
 			elif preparing_boost_info:
 				var boost_performing_player = preparing_boost_info['performing_player']
@@ -11835,6 +11948,7 @@ func continue_player_action_resolution(performing_player : Player):
 				continue_resolve_strike()
 			elif active_character_action:
 				active_character_action = false
+				active_bonus_turn_action = false
 				if game_state != Enums.GameState.GameState_WaitForStrike and game_state != Enums.GameState.GameState_Strike_Opponent_Set_First:
 					check_hand_size_advance_turn(performing_player)
 			elif active_exceed:
@@ -12331,6 +12445,14 @@ func do_choose_from_discard(performing_player : Player, card_ids : Array) -> boo
 				event_type = Enums.EventType.EventType_Strike_FromGauge
 			create_event(event_type, performing_player.my_id, 0)
 			return true
+		# Defensive Outrun triggers after the initiator's set effects already resolved,
+		# so resume the strike setup without replaying them.
+		if active_strike and active_strike.strike_state == StrikeState.StrikeState_Initiator_SetEffects:
+			_begin_defender_response_after_initiator_set()
+			return true
+		if active_strike and active_strike.strike_state == StrikeState.StrikeState_Defender_SetFirst:
+			strike_setup_defender_response()
+			return true
 		if not active_strike and active_character_action:
 			active_character_action = false
 			create_event(Enums.EventType.EventType_ForceStartStrike, performing_player.my_id, 0)
@@ -12400,9 +12522,15 @@ func do_force_for_effect(performing_player : Player, card_ids : Array, treat_ult
 		force_generated = 0
 		if decision_info.effect.get("cancel_resume_strike") or active_strike:
 			change_game_state(Enums.GameState.GameState_Strike_Processing)
-		elif active_character_action:
+		elif active_character_action and active_bonus_turn_action:
+			# Declining a bonus action's optional payment backs out of the action.
 			change_game_state(Enums.GameState.GameState_PickAction)
 			active_character_action = false
+			active_bonus_turn_action = false
+		elif active_character_action:
+			# The character action (or move) has already been taken, so declining
+			# a later payment just finishes it rather than refunding the action.
+			set_player_action_processing_state()
 		elif _is_action_resolution_in_progress():
 			# Declining an optional force payment during some other resolution
 			# (prepare, boost, start/end of turn, etc.) must resume that
@@ -12487,7 +12615,7 @@ func do_force_for_effect(performing_player : Player, card_ids : Array, treat_ult
 			performing_player.move_cards_to_overdrive(gauge_cards, "gauge")
 		else:
 			_append_log_full(Enums.LogType.LogType_CardInfo, performing_player, "generates force by discarding %s." % _log_card_name(card_names))
-			performing_player.discard(card_ids)
+			performing_player.discard(card_ids, 0, true)
 
 		if not handle_spend_life_for_force(performing_player, spent_life_for_force):
 			return false
@@ -12777,7 +12905,7 @@ func do_character_action(performing_player : Player, card_ids, action_idx : int 
 		for i in range(1, card_ids.size()):
 			card_names += ", " + card_db.get_card_name(card_ids[0])
 		_append_log_full(Enums.LogType.LogType_CardInfo, performing_player, "pays for the action by discarding %s." % _log_card_name(card_names))
-		performing_player.discard(card_ids)
+		performing_player.discard(card_ids, 0, true)
 	if not handle_spend_life_for_force(performing_player, spent_life_for_force):
 		return false
 	if game_over:
@@ -12790,6 +12918,7 @@ func do_character_action(performing_player : Player, card_ids, action_idx : int 
 	var exceed_detail = "exceed" if performing_player.exceeded else "default"
 	performing_player.used_character_action_details.append([exceed_detail, action_idx])
 	active_character_action = true
+	active_bonus_turn_action = false
 	do_effect_if_condition_met(performing_player, -1, action['effect'], null)
 	if game_state not in [
 			Enums.GameState.GameState_WaitForStrike,
@@ -12841,6 +12970,7 @@ func do_bonus_turn_action(performing_player : Player, action_index : int, infusi
 	# Handle the bonus action effects as a character action.
 	add_queued_effect(chosen_action)
 	active_character_action = true
+	active_bonus_turn_action = true
 	set_player_action_processing_state()
 	continue_player_action_resolution(performing_player)
 	return true

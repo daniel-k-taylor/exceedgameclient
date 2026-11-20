@@ -123,6 +123,47 @@ func test_emogine_holywarding_transform_payboost_gain_life():
 	assert_true(game_logic.do_boost(player1, player1.hand[-1].id, [gauge[0]]))
 	validate_life(player1, 21, player2, 30)
 
+
+func _holywarding_block_with_gauge(payment_definition: String, expected_life: int):
+	position_players(player1, 3, player2, 6)
+	add_transform(player1, "emogine_holywarding")
+	player1.life = 20
+	var payment_id = set_player_topdeck(player1, payment_definition)
+	var gauge = give_gauge(player1, 1)
+	assert_eq(gauge, [payment_id])
+	var block = give_player_specific_card(player1, "standard_normal_block")
+	var sweep = give_player_specific_card(player2, "standard_normal_sweep")
+	assert_true(game_logic.do_strike(player1, block, false, -1))
+	assert_true(game_logic.do_strike(player2, sweep, false, -1))
+	assert_eq(game_logic.decision_info.type, Enums.DecisionType.DecisionType_ForceForArmor)
+	assert_true(game_logic.do_force_for_armor(player1, gauge))
+	assert_true(player1.is_card_in_discards(payment_id))
+	validate_life(player1, expected_life, player2, 30)
+	assert_eq(game_logic.game_state, Enums.GameState.GameState_PickAction)
+
+
+func test_emogine_holywarding_transform_block_gauge_gain_life():
+	# Sweep (6 power) into Block: a 1-force gauge card leaves 2 damage, then +1 life for spending gauge.
+	_holywarding_block_with_gauge("standard_normal_cross", 19)
+
+
+func test_emogine_holywarding_transform_block_ultra_gauge_gain_life():
+	# A 2-force ultra from gauge blocks all damage, then +1 life.
+	_holywarding_block_with_gauge("emogine_touchofdivinity", 21)
+
+
+func test_emogine_holywarding_transform_block_hand_force_no_life():
+	position_players(player1, 3, player2, 6)
+	add_transform(player1, "emogine_holywarding")
+	player1.life = 20
+	var block = give_player_specific_card(player1, "standard_normal_block")
+	var sweep = give_player_specific_card(player2, "standard_normal_sweep")
+	var payment_id = give_player_specific_card(player1, "standard_normal_cross")
+	assert_true(game_logic.do_strike(player1, block, false, -1))
+	assert_true(game_logic.do_strike(player2, sweep, false, -1))
+	assert_true(game_logic.do_force_for_armor(player1, [payment_id]))
+	validate_life(player1, 18, player2, 30)
+
 func test_emogine_holywarding_transform_guiltypaean_transform_gain_life():
 	position_players(player1, 3, player2, 6)
 	add_transform(player1, "emogine_holywarding")

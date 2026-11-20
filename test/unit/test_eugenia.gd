@@ -274,6 +274,16 @@ func test_exceed_places_wonderland_and_ends_turn():
 	# Exceeding ends Eugenia's turn.
 	assert_eq(game_logic.active_turn_player, player2.my_id)
 
+func test_wonderland_card_uses_seeded_id_and_deck_image():
+	var rng_state_before = game_logic.random_number_generator.state
+	player1.exceed()
+	assert_eq(player1.set_aside_cards.size(), 1)
+	var wonderland_card = player1.set_aside_cards[0]
+	# The generated id must come from the seeded RNG so online clients agree.
+	assert_ne(game_logic.random_number_generator.state, rng_state_before)
+	assert_eq(wonderland_card.owner_id, player1.my_id)
+	assert_eq(wonderland_card.image_atlas.get("url"), player1.deck_def["image_resources"]["wonderland_exceeded"]["url"])
+
 # ===== EXCEEDED PASSIVE: add a discarded card to Wonderland =====
 
 func test_exceeded_passive_adds_card_to_wonderland():

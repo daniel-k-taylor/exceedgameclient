@@ -165,6 +165,21 @@ func test_briefcase_hit_pulls_boosted_card_from_bottom_of_opponent_discard():
 	assert_true(player1.is_card_in_briefcase(boosted_id))
 	assert_false(player2.is_card_in_discards(boosted_id))
 
+func test_briefcase_hit_takes_bottom_most_boost_card():
+	player1.exceeded = true
+	var bottom_id = give_player_specific_card(player2, "standard_normal_cross")
+	var top_id = give_player_specific_card(player2, "standard_normal_grasp")
+	player2.discard([bottom_id])
+	player2.discard([top_id])
+	assert_eq(player2.discards[0].id, bottom_id)
+	assert_eq(player2.discards[-1].id, top_id)
+
+	game_logic.handle_strike_effect(-1, {"effect_type": "renea_briefcase_hit"}, player1)
+
+	assert_true(player1.is_card_in_briefcase(bottom_id), "the bottom-most boost card should be taken")
+	assert_false(player1.is_card_in_briefcase(top_id))
+	assert_true(player2.is_card_in_discards(top_id))
+
 func test_on_exceed_moves_boosted_cards_from_opponent_discard_to_briefcase():
 	var boosted_ids = []
 	for def_id in ["standard_normal_grasp", "standard_normal_cross", "standard_normal_spike"]:

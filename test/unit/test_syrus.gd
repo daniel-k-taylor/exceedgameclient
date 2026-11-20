@@ -516,3 +516,36 @@ func test_reckless_greed_offers_the_passive_boost_after_riptides_bonus_action():
 	assert_true(game_logic.do_choice(player1, choice_index))
 	assert_true(player1.is_card_in_discards(boost_id))
 	assert_eq(game_logic.game_state, Enums.GameState.GameState_WaitForStrike)
+
+func _symphony_hand_after(seed_value : int) -> Array:
+	var deck = CardDataManager.get_deck_from_str_id("syrus")
+	var loader = CardImageLoader.new(true)
+	var g = LocalGame.new(loader)
+	g.initialize_game(deck, deck, "p1", "p2", Enums.PlayerId.PlayerId_Player, seed_value)
+	g.draw_starting_hands_and_begin()
+	g.do_mulligan(g.player, [])
+	g.do_mulligan(g.opponent, [])
+	var p = g.player
+	p.discards.clear()
+	var db = g.get_card_database()
+	for i in range(10):
+		var card = GameCard.new(11001 + i, CardDataManager.get_card("standard_normal_spike"), p.my_id)
+		db._test_insert_card(card)
+		p.discards.append(card)
+	p.hand = p.hand.slice(0, 2)
+	g.handle_strike_effect(-1, { "effect_type": "syrus_return_to_hand_until_7" }, p)
+	var returned = []
+	for card in p.hand:
+		returned.append(card.id)
+	returned.sort()
+	g.teardown()
+	g.free()
+	return returned
+
+func test_symphony_picks_are_identical_for_the_same_seed():
+	# Online clients share the seed, so the random picks must match exactly.
+	var a = _symphony_hand_after(24680)
+	var b = _symphony_hand_after(24680)
+	assert_eq(a.size(), 7)
+	assert_eq(a, b)
+	assert_ne(a, _symphony_hand_after(24681), "Different seeds should pick a different subset.")
