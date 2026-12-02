@@ -103,6 +103,26 @@ func get_player_name(id):
 func get_player_life(id):
 	return _get_player(id).life
 
+# Conditions on an effect choice's own options that only depend on what a player has (cards in
+# hand, in Gauge...): checked so an option that can't happen right now isn't offered.
+const CHOICE_OPTION_CONDITIONS := ["min_cards_in_hand", "min_cards_in_gauge", "same_card_as_boost_in_hand"]
+
+# Whether an effect choice's option can happen right now: it can be chosen (e.g. enough life to
+# spend) and its own condition, if it is one of CHOICE_OPTION_CONDITIONS, is met.
+func is_choice_option_available(player_id, option) -> bool:
+	if not (option is Dictionary) or current_game == null:
+		return true
+	var p = _get_player(player_id)
+	if not p.can_choose_effect(option):
+		return false
+	var cond := str(option.get("condition", ""))
+	if cond in CHOICE_OPTION_CONDITIONS:
+		var lg = current_game.local_game if current_game is RemoteGame else current_game
+		if cond == "same_card_as_boost_in_hand" and lg.active_boost == null:
+			return true
+		return lg.is_effect_condition_met(p, option, LocalStrikeConditions.new())
+	return true
+
 func get_player_location(id):
 	return _get_player(id).arena_location
 
@@ -705,8 +725,21 @@ func submit_strike(
 	opponent_sets_first : bool = false,
 	use_face_attack : bool = false
 ) -> bool:
+	# (Phone layout: a "Strike or Pass" choice asked as the strike pick: the choice first, the
+	# strike once the game asks for it. See Game._phone_strike_choice_as_pick.)
+	if deferred_strike_choice >= 0 and player == Enums.PlayerId.PlayerId_Player:
+		var choice_index := deferred_strike_choice
+		deferred_strike_choice = -1
+		deferred_strike = [card_id, wild_strike, ex_card_id, opponent_sets_first, use_face_attack]
+		var chose := submit_choice(player, choice_index)
+		if not chose:
+			deferred_strike = []
+		return chose
 	var game_player = _get_player(player)
 	return current_game.do_strike(game_player, card_id, wild_strike, ex_card_id, opponent_sets_first, use_face_attack)
+
+var deferred_strike_choice : int = -1
+var deferred_strike : Array = []
 
 func submit_force_for_armor(player : Enums.PlayerId, card_ids : Array, use_free_force : bool, spent_life_for_force : int) -> bool:
 	var game_player = _get_player(player)
@@ -716,10 +749,25 @@ func submit_mulligan(player : Enums.PlayerId, card_ids : Array) -> bool:
 	var game_player = _get_player(player)
 	return current_game.do_mulligan(game_player, card_ids)
 
+# Phone layout: a "you may boost a card" effect choice (Throw Servant: Boost and Sustain / Pass) is
+# asked as the boost pick itself. The boost picked is held here while the choice is submitted
+# (deferred_boost_choice: its index), and submitted when the game asks for the boost.
+var deferred_boost_choice : int = -1
+var deferred_boost : Array = []
+
 func submit_boost(player : Enums.PlayerId, card_id : int, payment_card_ids,
 		use_free_force : bool, spent_life_for_force : int, additional_boost_ids : Array = [],
 		facedown_override = null, infusion_cost : InfusionCost = null) -> bool:
 	var game_player = _get_player(player)
+	if deferred_boost_choice >= 0 and player == Enums.PlayerId.PlayerId_Player:
+		var choice_index := deferred_boost_choice
+		deferred_boost_choice = -1
+		deferred_boost = [card_id, payment_card_ids, use_free_force, spent_life_for_force,
+			additional_boost_ids, facedown_override, infusion_cost]
+		var chose := submit_choice(player, choice_index)
+		if not chose:
+			deferred_boost = []
+		return chose
 	return current_game.do_boost(game_player, card_id, payment_card_ids, use_free_force,
 		spent_life_for_force, additional_boost_ids, facedown_override, infusion_cost)
 

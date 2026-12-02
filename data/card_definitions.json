@@ -36987,7 +36987,7 @@
 			"boost_type": "continuous",
 			"force_cost": 1,
 			"cancel_cost": -1,
-			"display_name": "Inseperable",
+			"display_name": "Inseparable",
 			"effects": [
 				{
 					"timing": "during_strike",
@@ -46585,6 +46585,7 @@
 						"amount": 1
 					},
 					"overall_effect": null,
+					"mini_star_if_used": true,
 					"force_max": 1
 				}
 			]
@@ -46648,6 +46649,7 @@
 						"amount": 1
 					},
 					"overall_effect": null,
+					"mini_star_if_used": true,
 					"force_max": 1
 				}
 			]

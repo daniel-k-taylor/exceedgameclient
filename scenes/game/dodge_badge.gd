@@ -5,6 +5,7 @@ extends "res://scenes/game/pop_badge.gd"
 # little bounce and fades away when told to.
 
 var text : String = "DODGE"
+var _icon : Control = null # (a small picture after the text: Shield Knight, or the Normal-win plate)
 var _t : float = 0.0
 var _label : Label
 var _bubbles : Array = []
@@ -36,17 +37,39 @@ func set_text(t : String) -> void:
 		_label.text = t
 		_fit_label()
 
+# A small square picture shown after the text (null: none).
+func set_icon(c : Control) -> void:
+	if _icon != null and is_instance_valid(_icon) and _icon != c:
+		_icon.queue_free()
+	_icon = c
+	if c != null and c.get_parent() == null:
+		c.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		add_child(c)
+	_fit_label()
+
 func _fit_label() -> void:
 	if _label == null:
 		return
 	_label.position = Vector2.ZERO
 	_label.size = size
+	var has_icon : bool = _icon != null and is_instance_valid(_icon)
+	var icon_w := size.y * 0.58 if has_icon else 0.0
+	var gap := size.y * 0.12 if has_icon else 0.0
 	var fs := maxi(12, int(size.y * 0.48))
 	var f : Font = _label.get_theme_font("font")
-	while fs > 10 and f.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > size.x - size.y * 0.9:
+	while fs > 10 and f.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > size.x - size.y * 0.9 - icon_w - gap:
 		fs -= 1
 	_label.add_theme_font_size_override("font_size", fs)
 	_label.add_theme_constant_override("outline_size", maxi(4, int(size.y * 0.14)))
+	_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT if has_icon else HORIZONTAL_ALIGNMENT_CENTER
+	if has_icon:
+		# Text and picture centred together.
+		var tw := f.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+		var x0 := (size.x - tw - gap - icon_w) / 2.0
+		_label.position = Vector2(x0, 0.0)
+		_label.size = Vector2(tw + 2.0, size.y)
+		_icon.position = Vector2(x0 + tw + gap, (size.y - icon_w) / 2.0)
+		_icon.size = Vector2(icon_w, icon_w)
 
 func _process(delta : float) -> void:
 	_t += delta

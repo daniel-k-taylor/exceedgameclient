@@ -55,13 +55,22 @@ func _draw() -> void:
 		rr = minf(rr, minf(fc.y, h - fc.y))
 		if rr > 3.0:
 			draw_circle(fc, rr, Color(0.7, 0.9, 1.0, f["a"] * 0.6))
-	# Cracks: a soft blue shadow under a thin white line.
+	# Cracks: a soft blue shadow under a thin white line, kept inside the block's border (cut
+	# off at a slightly inset outline, so none reach past the bevel or the chamfered corners).
+	var i := 2.5
+	var ci := maxf(c - i * 0.4, 0.0)
+	var inner := PackedVector2Array([
+		Vector2(ci + i, i), Vector2(w - ci - i, i), Vector2(w - i, ci + i), Vector2(w - i, h - ci - i),
+		Vector2(w - ci - i, h - i), Vector2(ci + i, h - i), Vector2(i, h - ci - i), Vector2(i, ci + i)])
 	for pts in _cracks:
 		var line := PackedVector2Array()
 		for q in pts:
 			line.append(Vector2(q.x * w, q.y * h))
-		draw_polyline(line, Color(0.0, 0.04, 0.12, 0.6), 2.6)
-		draw_polyline(line, Color(0.62, 0.86, 1.0, 0.55), 1.1)
+		for piece in Geometry2D.intersect_polyline_with_polygon(line, inner):
+			if piece.size() < 2:
+				continue
+			draw_polyline(piece, Color(0.0, 0.04, 0.12, 0.6), 2.6)
+			draw_polyline(piece, Color(0.62, 0.86, 1.0, 0.55), 1.1)
 	# Bevel: bright on the top / left, deeper blue on the bottom / right.
 	draw_polyline(PackedVector2Array([Vector2(0, h - c), Vector2(0, c), Vector2(c, 0), Vector2(w - c, 0)]),
 			Color(0.7, 0.92, 1.0, 0.9), 3.0)

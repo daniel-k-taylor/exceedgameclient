@@ -1389,6 +1389,22 @@ func get_effect_type_text(effect, card_name_source : String = "", char_effect_pa
 				effect_str += "Pull " + str(effect['amount'])
 		StrikeEffects.PullAnyNumberOfSpacesAndGainPower:
 			effect_str += "Pull any amount and +1 Power per space pulled."
+		StrikeEffects.PullNotPast:
+			if int(effect.get('amount', 0)) >= 8:
+				effect_str += "Pull up to you"
+			else:
+				effect_str += "Pull %s (not past you)" % str(effect['amount'])
+		StrikeEffects.HigherSpeedMisses:
+			if 'dodge_at_speed_greater_or_equal' in effect:
+				effect_str += "Attacks with Speed %s+ miss you" % str(effect['dodge_at_speed_greater_or_equal'])
+			else:
+				effect_str += "Faster attacks miss you"
+		StrikeEffects.GiveToPlayer:
+			effect_str += "Give this attack to the opponent as a Continuous Boost"
+		StrikeEffects.MultiplySpeedBonuses:
+			effect_str += "Speed bonuses x%s" % str(effect['amount'])
+		StrikeEffects.ExceedEndOfTurn:
+			effect_str += "Exceed at end of turn"
 		StrikeEffects.PullToRange:
 			effect_str += "Pull to range %s" % str(effect['amount'])
 		StrikeEffects.PullToBuddy:

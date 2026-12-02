@@ -3446,6 +3446,8 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 		StrikeEffects.DodgeNormals:
 			performing_player.strike_stat_boosts.dodge_normals = true
 			_append_log_full(Enums.LogType.LogType_Effect, performing_player, "is now dodging normal attacks!")
+			# (the phone layout's DODGE badge; the desktop ignores it)
+			create_event(Enums.EventType.EventType_Strike_StatusBadge, performing_player.my_id, 0, "dodge_normals")
 		StrikeEffects.Draw:
 			var amount = effect['amount']
 			if str(amount) == "strike_x":
@@ -5796,6 +5798,8 @@ func handle_strike_effect(card_id : int, effect, performing_player : Player):
 			var previous_location = opposing_player.arena_location
 			performing_player.pull_not_past(effect['amount'])
 			var new_location = opposing_player.arena_location
+			# (phone layout: a BARRIER badge while the pulled opponent is held at this character)
+			create_event(Enums.EventType.EventType_Strike_StatusBadge, performing_player.my_id, 0, "barrier_temp")
 			_append_log_full(Enums.LogType.LogType_CharacterMovement, opposing_player, "is pulled %s without going past %s, moving from space %s to %s." % [str(effect['amount']), performing_player.name, str(previous_location), str(new_location)])
 		StrikeEffects.PullFromSource:
 			var attack_source_location = get_attack_origin(performing_player, opposing_player.arena_location)
@@ -12539,6 +12543,10 @@ func do_force_for_effect(performing_player : Player, card_ids : Array, treat_ult
 
 		if not handle_spend_life_for_force(performing_player, spent_life_for_force):
 			return false
+
+		# (Zsolt's Mad Dog / Press the Attack: the phone layout gives a mini strike star when used)
+		if decision_info.effect.get('mini_star_if_used', false) and active_strike:
+			create_event(Enums.EventType.EventType_Strike_StatusBadge, performing_player.my_id, decision_info.choice_card_id, "mini_star")
 			
 		for i in range(0, effect_times):
 			do_effect_if_condition_met(performing_player, decision_info.choice_card_id, decision_effect, null)

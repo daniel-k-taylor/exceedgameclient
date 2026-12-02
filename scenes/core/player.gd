@@ -370,6 +370,10 @@ var plague_knight_discard_names : Array[String]
 var public_hand : Array[String]
 var public_hand_questionable : Array[String]
 var public_hand_tracked_topdeck : Array[int]
+# Cards in this player's deck whose place they know, because they put them there themselves:
+# card id -> true when it is known from the bottom of the deck, false from the top. Forgotten when
+# the deck is shuffled; cards that have left the deck are dropped by get_self_known_deck().
+var self_known_deck : Dictionary = {}
 var public_hand_facedown_boost_ids : Array[int]
 var public_topdeck_id : int
 var skip_end_of_turn_draw : bool
@@ -636,6 +640,7 @@ func initial_shuffle():
 
 func random_shuffle_deck():
 	public_topdeck_id = -1
+	self_known_deck.clear()
 	parent.shuffle_array(deck)
 
 func random_shuffle_discard_in_place():
@@ -1048,6 +1053,7 @@ func move_card_from_hand_to_deck(id : int, destination_index : int = 0, on_botto
 			else:
 				deck.insert(destination_index, card)
 				to_top_deck = destination_index == 0
+			self_known_deck[card.id] = on_bottom
 
 			if len(deck) == 1:
 				to_top_deck = true
@@ -1272,8 +1278,11 @@ func remove_top_card_from_deck():
 func add_top_deck_to_bottom():
 	if deck.size() > 0:
 		var card = deck[0]
+		var was_known : bool = self_known_deck.has(card.id) or public_topdeck_id == card.id or can_see_topdeck()
 		deck.append(card)
 		deck.remove_at(0)
+		if was_known:
+			self_known_deck[card.id] = true
 	parent._append_log_full(Enums.LogType.LogType_CardInfo, self, "moves the top card of their deck to the bottom of their deck.")
 
 func add_top_deck_to_gauge(amount : int):
@@ -2571,6 +2580,18 @@ func seal_topdeck():
 			on_hand_removed_topdeck(card.id)
 		parent.do_seal_effect(self, card.id, "deck")
 
+# The cards of this deck whose place this player knows: [{id, bottom, pos}] where pos counts from
+# the top (bottom false: 1 is the top card) or from the bottom (bottom true: 1 is the bottom card).
+func get_self_known_deck() -> Array:
+	var out : Array = []
+	var n := deck.size()
+	for i in range(n):
+		var cid : int = deck[i].id
+		if self_known_deck.has(cid):
+			var bottom : bool = self_known_deck[cid]
+			out.append({"id": cid, "bottom": bottom, "pos": (n - i) if bottom else (i + 1)})
+	return out
+
 func can_see_topdeck():
 	return has_passive("topdeck_visible_to_self")
 
@@ -2807,6 +2828,7 @@ func add_to_top_of_deck(card : GameCard, public : bool):
 	if _discard_card_that_cannot_be_owned(card):
 		return []
 	deck.insert(0, card)
+	self_known_deck[card.id] = false
 	if public:
 		public_topdeck_id = card.id
 	else:

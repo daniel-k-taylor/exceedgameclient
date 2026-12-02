@@ -463,6 +463,26 @@ func can_seal_transforms_for_gauge() -> bool:
 # Tournelouse's normals count as transforms until he exceeds, so the UI has to
 # route them to the transform action even though their printed boost is a
 # regular normal boost.
+# Two copies of the same transform card from your hand, selected together: an EX Transform
+# (picked before tapping your area, or after it while choosing a boost).
+func is_ex_transform_pair(cards : Array) -> bool:
+	if not game_wrapper or cards.size() != 2 or cards[0] == null or cards[1] == null:
+		return false
+	var id1 : int = cards[0].card_id
+	var id2 : int = cards[1].card_id
+	if id1 == id2:
+		return false
+	if not game_wrapper.is_card_in_hand(Enums.PlayerId.PlayerId_Player, id1) \
+			or not game_wrapper.is_card_in_hand(Enums.PlayerId.PlayerId_Player, id2):
+		return false
+	var card_db = game_wrapper.get_card_database()
+	if not card_db.are_same_card(id1, id2):
+		return false
+	var is_tf : bool = card_db.get_card(id1).definition['boost']['boost_type'] == "transform" \
+			or game_wrapper.player_treats_card_as_transform(Enums.PlayerId.PlayerId_Player, id1)
+	return is_tf and game_wrapper.can_do_ex_transform(Enums.PlayerId.PlayerId_Player) \
+			and game_wrapper.can_player_ex_transform(Enums.PlayerId.PlayerId_Player, id1)
+
 func acts_as_transform_card(card_id : int, limitation : String = "") -> bool:
 	if not game_wrapper:
 		return false
@@ -1772,6 +1792,9 @@ func get_discard_location(discard_node):
 
 func discard_card(card, discard_node, new_parent, is_player : bool, from_top : int):
 	var discard_pos = get_discard_location(discard_node)
+	# Phone layout: off the top of the deck (Hellraiser...): from the deck's icon, its size.
+	if phone_layout != null and phone_layout._in_deck_zone(card):
+		phone_layout.place_at_deck_icon(card, card.get_parent().name == "PlayerDeck")
 	# Make sure the card is faceup.
 	make_card_revealed(card)
 	card.discard_to(discard_pos, CardBase.CardState.CardState_Discarded)
@@ -1806,6 +1829,18 @@ func draw_card(card_id : int, is_player : bool):
 
 	# Start the card at the deck.
 	card.set_card_and_focus(get_deck_button_position(is_player), null, null)
+	# (Phone layout: on the deck's icon, the icon's size)
+	if phone_layout != null:
+		phone_layout.place_at_deck_icon(card, is_player)
+		if is_player:
+			card.set_meta("phone_draw_from_scale", card.card_features.scale)
+	# Phone layout: the opponent's drawn card passes their extra cards (asterisk) icon on its way
+	# to their hand: it flies over it (back to its hand's drawing order once it lands, see
+	# CardBase._end_hand_flight).
+	# (Yours too: it flies over your icon bar's metal border on its way up from your deck.)
+	if phone_layout != null:
+		card.z_as_relative = false
+		card.z_index = CardBase.PHONE_ZONE_FLIGHT_Z
 
 	layout_player_hand(is_player)
 
@@ -1865,7 +1900,7 @@ func create_card(id, card_def, image_url_index, cardback_url, parent, is_opponen
 	if phone_layout != null:
 		var badge : Dictionary = phone_layout.badge_for(card_def, is_opponent)
 		if not badge.is_empty():
-			new_card.set_badge(badge["text"], badge["color"], badge.get("s6", false), badge.get("s3", false), badge.get("s1", false))
+			new_card.set_badge(badge["text"], badge["color"], badge.get("s6", false), badge.get("s3", false), badge.get("s1", false), badge.get("s4", false), badge.get("s8", false), badge.get("s2", false))
 	new_card.raised_card.connect(on_card_raised)
 	new_card.lowered_card.connect(on_card_lowered)
 	new_card.clicked_card.connect(on_card_clicked)
@@ -2122,6 +2157,10 @@ func can_select_card(card):
 						and game_wrapper.player_treats_card_as_transform(Enums.PlayerId.PlayerId_Player, card.card_id) \
 						and game_wrapper.can_player_ex_transform(Enums.PlayerId.PlayerId_Player, card.card_id):
 					valid_card = true
+			# A second copy of the selected transform card: an EX Transform.
+			if not valid_amount and select_boost_amount <= 1 and !select_boost_limitation and in_hand \
+					and len(selected_cards) == 1 and is_ex_transform_pair([selected_cards[0], card]):
+				return true
 			return valid_amount and valid_card
 		UISubState.UISubState_SelectCards_ForceForBoost:
 			return (in_gauge or in_hand) and selected_boost_to_pay_for != card.card_id
@@ -2270,6 +2309,64 @@ func sort_cards(cards, mix_ultras : bool, speed_only : bool):
 			return sort_key_a < sort_key_b
 	)
 
+# Conditions about a player's own state that hold whatever the strike does: a boost's bonus under
+# one of these can be shown as it applies right now.
+const STATE_CONDITIONS := ["life_equal_or_below", "life_equals", "life_less_than_opponent", "exceeded",
+	"not_exceeded", "opponent_exceeded", "opponent_not_exceeded", "is_infused", "is_not_infused",
+	"max_cards_in_hand", "min_cards_in_hand", "max_cards_in_gauge", "min_gauge", "min_cards_in_deck",
+	"min_cards_in_discard", "has_any_transform", "boost_in_play", "no_boost_in_play"]
+
+# An effect with its state conditions settled for `player` now: met ones are dropped (the bonus just
+# applies), a link of its "and" chain whose condition isn't met is left off (with what follows it).
+# null when the effect's own state condition isn't met. Effects with no state condition come back
+# as they are.
+func _effect_as_it_applies_now(effect, player):
+	if not (effect is Dictionary) or player == null:
+		return effect
+	var lg = game_wrapper.current_game.local_game if game_wrapper.current_game is RemoteGame else game_wrapper.current_game
+	if lg == null:
+		return effect
+	var touched := false
+	var node = effect
+	while node is Dictionary:
+		if str(node.get("condition", "")) in STATE_CONDITIONS:
+			touched = true
+			break
+		node = node.get("and")
+	if not touched:
+		return effect
+	var copy : Dictionary = effect.duplicate(true)
+	if str(copy.get("condition", "")) in STATE_CONDITIONS:
+		if not lg.is_effect_condition_met(player, copy, LocalStrikeConditions.new()):
+			return null
+		copy.erase("condition")
+		copy.erase("condition_amount")
+	var cur : Dictionary = copy
+	while cur.get("and") is Dictionary:
+		var nxt : Dictionary = cur["and"]
+		if str(nxt.get("condition", "")) in STATE_CONDITIONS:
+			if not lg.is_effect_condition_met(player, nxt, LocalStrikeConditions.new()):
+				cur.erase("and")
+				break
+			nxt.erase("condition")
+			nxt.erase("condition_amount")
+		cur = nxt
+	return copy
+
+# A hand card's sort key: Normals by speed, then Specials and Ultras; in the phone layout the
+# Specials / Ultras go in the order of their markers (I, II, III... / α, β...), not by speed.
+func _hand_sort_key(card_id : int) -> String:
+	var db = game_wrapper.get_card_database()
+	if phone_layout != null:
+		var lc = db.get_card(card_id)
+		if lc != null and str(lc.definition.get("type", "")) in ["special", "ultra"]:
+			var mark : String = str(phone_layout.badge_for(lc.definition, false).get("text", ""))
+			var list : Array = phone_layout.ROMAN if lc.definition["type"] == "special" else phone_layout.GREEK
+			var rank : int = list.find(mark)
+			if rank >= 0:
+				return "%d_%02d_%s" % [200 if lc.definition["type"] == "special" else 300, rank, lc.definition.get("display_name", "")]
+	return db.get_card_sort_key(card_id)
+
 func sort_player_hand(hand_zone):
 	# Only intended to be called for the player, not opponent.
 	var sorted_nodes = hand_zone.get_children()
@@ -2280,8 +2377,8 @@ func sort_player_hand(hand_zone):
 			assert(b is CardBase)
 			var card_a = a as CardBase
 			var card_b = b as CardBase
-			var sort_key_a = game_wrapper.get_card_database().get_card_sort_key(card_a.card_id)
-			var sort_key_b = game_wrapper.get_card_database().get_card_sort_key(card_b.card_id)
+			var sort_key_a = _hand_sort_key(card_a.card_id)
+			var sort_key_b = _hand_sort_key(card_b.card_id)
 			return sort_key_a < sort_key_b
 	)
 
@@ -2365,7 +2462,11 @@ func layout_player_hand(is_player : bool):
 				min_x = hand_center.x - new_diff / 2
 
 				# Shuffle children in hand_zone if not a replay.
-				if not replay_mode:
+				# (phone: only with "Sort enemy hand" on in Phone Toggles, and only against the CPU; off,
+				# and always in an online match, drawn cards go on the right: the cards are never
+				# arranged by what they are, which would give their face-down hand away)
+				if not replay_mode and (phone_layout == null
+						or (phone_layout.toggle_sort_enemy_hand and game_wrapper.is_ai_game())):
 					var children = hand_zone.get_children()
 					for child in children:
 						hand_zone.move_child(child, randi() % num_cards)
@@ -2635,10 +2736,14 @@ func _on_continuous_boost_added(event):
 		boost_card_loc = $AllCards/OpponentBoosts
 
 	var pos = get_boost_zone_center(boost_zone)
+	var from_strike : bool = card.get_parent() == $AllCards/Striking
 	card.discard_to(pos, CardBase.CardState.CardState_InBoost)
 	reparent_to_zone(card, boost_card_loc)
 	spawn_damage_popup("+ Continuous Boost", player)
 	if phone_layout != null:
+		if from_strike:
+			# (an attack set as a boost as its strike ends: Rose Toss from Swoop)
+			phone_layout.strike_card_to_boost(card, player == Enums.PlayerId.PlayerId_Player)
 		# Phone: the card has already flown into its boost box (and its text shows there) when
 		# it was played, so there is nothing more to wait for here.
 		return 0.0
@@ -2694,6 +2799,11 @@ func _on_discard_continuous_boost_begin(event):
 			"ok_enabled": true,
 			"cancel_visible": can_pass,
 		}
+		# (Phone layout: the pick is from your own boost window when only your boosts can be
+		# chosen, so the window's rows and its "a pick is waiting" glow go with that one.)
+		if phone_layout != null and (limitation in ["mine", "in_opponent_space"] \
+				or game_wrapper.get_player_discardable_boost_count(Enums.PlayerId.PlayerId_Opponent) == 0):
+			popout_instruction_info["popout_type"] = CardPopoutType.CardPopoutType_BoostPlayer
 		enable_instructions_ui(instruction_text, true, can_pass, {})
 		if limitation == "in_opponent_space":
 			select_card_name_boost_restriction = event['extra_info']
@@ -2805,6 +2915,18 @@ func _on_boost_played(event):
 	spawn_damage_popup(boost_text, player)
 	return BoostDelay
 
+# Phone layout: an effect that moves cards from your hand (to the Gauge, the discard...) with your
+# hand empty has nothing to move: it is answered with no cards, without asking. Returns true when
+# it was. (When a draw could come first, the game asks for the order of the effects before this,
+# and the effect is only asked here once its turn has come.)
+func _phone_skip_empty_hand_pick(submit_none : Callable) -> bool:
+	if phone_layout == null or game_wrapper.get_player_hand_size(Enums.PlayerId.PlayerId_Player) > 0:
+		return false
+	if submit_none.call():
+		change_ui_state(UIState.UIState_WaitForGameServer)
+		return true
+	return false
+
 func _on_choose_card_hand_to_gauge(event):
 	var player = event['event_player']
 	var min_amount = event['number']
@@ -2815,6 +2937,9 @@ func _on_choose_card_hand_to_gauge(event):
 	select_card_destination = decision_info.destination
 	var show_restriction_list_ui = decision_info.effect.get("show_restriction_list_ui", false)
 	if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
+		# (Phone layout: nothing in hand to move: the effect is skipped without asking)
+		if _phone_skip_empty_hand_pick(func(): return game_wrapper.submit_relocate_card_from_hand(Enums.PlayerId.PlayerId_Player, [])):
+			return
 		if prepared_character_action_data_available('gauge_from_hand'):
 			var selected_card_ids = prepared_character_action_data['hand_to_gauge_cards']
 			var success = game_wrapper.submit_relocate_card_from_hand(Enums.PlayerId.PlayerId_Player, selected_card_ids)
@@ -2865,7 +2990,9 @@ func _on_choose_from_discard(event):
 		elif source == "sealed":
 			_on_player_sealed_clicked()
 		elif source == "overdrive":
-			_on_player_overdrive_gauge_clicked()
+			# (phone layout: picked from the Overdrive's boxes in the gauge strip instead)
+			if phone_layout == null or not phone_layout.overdrive_pick_in_gauge():
+				_on_player_overdrive_gauge_clicked()
 		selected_cards = []
 		select_card_require_min = game_wrapper.get_decision_info().amount_min
 		select_card_require_max = game_wrapper.get_decision_info().amount
@@ -3401,6 +3528,17 @@ func _on_force_start_boost(event):
 		boost_amount = event['number']
 
 	spawn_damage_popup("Boost!", player)
+	if player == Enums.PlayerId.PlayerId_Player and not observer_mode and not game_wrapper.deferred_boost.is_empty():
+		# (Phone layout: the boost was already picked with the choice that led here)
+		var b : Array = game_wrapper.deferred_boost
+		game_wrapper.deferred_boost = []
+		phone_boost_choice_pass = -1
+		var ok = game_wrapper.submit_boost(Enums.PlayerId.PlayerId_Player, b[0], b[1], b[2], b[3], b[4], b[5], b[6])
+		if ok:
+			change_ui_state(UIState.UIState_WaitForGameServer)
+			return 0.0
+		begin_boost_choosing(false, valid_zones, limitation, ignore_costs, boost_amount)
+		return 0.0
 	if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
 		if prepared_character_action_data_available('boost_from_gauge'):
 			var boost_card = prepared_character_action_data['boost_card']
@@ -3435,6 +3573,17 @@ func _on_force_start_strike(event):
 	if decision_info.limitation == "EX":
 		require_ex = true
 	spawn_damage_popup("Strike!", player)
+	if player == Enums.PlayerId.PlayerId_Player and not observer_mode and not game_wrapper.deferred_strike.is_empty():
+		# (Phone layout: the strike was already picked with the choice that led here)
+		var st : Array = game_wrapper.deferred_strike
+		game_wrapper.deferred_strike = []
+		phone_strike_choice_pass = -1
+		phone_strike_choice_bonus = false
+		if game_wrapper.submit_strike(Enums.PlayerId.PlayerId_Player, st[0], st[1], st[2], st[3], st[4]):
+			change_ui_state(UIState.UIState_WaitForGameServer)
+			return 0.0
+		begin_strike_choosing(false, false, false, disable_wild_swing, disable_ex, require_ex)
+		return 0.0
 	if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
 		if prepared_character_action_data_available('strike'):
 			var success = false
@@ -3551,6 +3700,9 @@ func _on_choose_to_discard(event, informative_only : bool):
 	if not informative_only:
 		var limitation = decision_info.limitation
 		if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
+			# (Phone layout: nothing in hand to discard: the effect is skipped without asking)
+			if source == "hand" and _phone_skip_empty_hand_pick(func(): return game_wrapper.submit_choose_to_discard(Enums.PlayerId.PlayerId_Player, [])):
+				return SmallNoticeDelay
 			if prepared_character_action_data_available("self_discard_choose"):
 				var discard_ids = prepared_character_action_data['discard_ids']
 				var success = game_wrapper.submit_choose_to_discard(Enums.PlayerId.PlayerId_Player, discard_ids)
@@ -4140,7 +4292,8 @@ func begin_gauge_strike_choosing(strike_response : bool, cancel_allowed : bool, 
 			new_sub_state = UISubState.UISubState_SelectCards_StrikeCard_FromSealed
 	change_ui_state(UIState.UIState_SelectCards, new_sub_state)
 
-func begin_boost_choosing(can_cancel : bool, valid_zones : Array, limitation : String, ignore_costs : bool, boost_amount : int):
+func begin_boost_choosing(can_cancel : bool, valid_zones : Array, limitation : String, ignore_costs : bool, boost_amount : int,
+		instructions_override : String = ""):
 	selected_cards = []
 	selected_boost_facedown_override = null
 	var count_str = "a"
@@ -4157,7 +4310,8 @@ func begin_boost_choosing(can_cancel : bool, valid_zones : Array, limitation : S
 		"valid_zones": valid_zones,
 		"limitation": limitation,
 		"ignore_costs": ignore_costs,
-		"boost_amount": boost_amount
+		"boost_amount": boost_amount,
+		"instructions": instructions_override,
 	}
 	var limitation_str = "card%s" % plural
 	if limitation and limitation != "transform":
@@ -4177,6 +4331,8 @@ func begin_boost_choosing(can_cancel : bool, valid_zones : Array, limitation : S
 		available_boost_action_str = "transform"
 
 	var instructions = "Select %s %s to %s from %s%s." % [count_str, limitation_str, available_boost_action_str, zone_str, character_action_str]
+	if instructions_override != "":
+		instructions = instructions_override
 	if 'gauge' in valid_zones:
 		_on_player_gauge_gauge_clicked()
 	elif 'discard' in valid_zones: # can't open two zones at once
@@ -4377,6 +4533,12 @@ func _move_card_to_strike_area(card, strike_area, new_parent, is_player : bool, 
 	var pos = strike_area.global_position + strike_area.size * strike_area.scale /2
 	if is_ex:
 		pos.x += CardBase.get_hand_card_size().x
+	# Phone layout: where the card came from (its hand / deck), for the strike stars.
+	if phone_layout != null:
+		card.set_meta("phone_strike_from", str(card.get_parent().name))
+		card.set_meta("phone_strike_from_xform", [card.card_features.global_position,
+				card.card_features.global_rotation, card.card_features.global_scale, card.is_front_showing()])
+		phone_layout.adjust_strike_origin(card, is_player)
 	card.discard_to(pos, CardBase.CardState.CardState_InStrike)
 	card.get_parent().remove_child(card)
 	new_parent.add_child(card)
@@ -4418,6 +4580,7 @@ func _on_strike_started(event, is_ex : bool, is_wild : bool = false):
 		# The opponent striking face up: the STRIKE banner names the card.
 		if reveal_immediately and player == Enums.PlayerId.PlayerId_Opponent:
 			phone_layout.strike_stage.name_opponent_strike(card)
+			phone_layout.strike_stage.show_faceup_eye(card)
 		if is_ex or is_ex_strike:
 			phone_layout.show_ex_badge(player == Enums.PlayerId.PlayerId_Player)
 
@@ -4430,6 +4593,9 @@ func _on_strike_started_extra_attack(event):
 		_move_card_to_strike_area(card, $PlayerStrike/StrikeZone, $AllCards/Striking, true, false)
 	else:
 		_move_card_to_strike_area(card, $OpponentStrike/StrikeZone, $AllCards/Striking, false, false)
+	# Phone layout: the strike plate places it beside the attack it joins.
+	if phone_layout != null:
+		phone_layout.strike_stage.stage_extra_attack(card, player == Enums.PlayerId.PlayerId_Player)
 
 
 func _on_strike_do_response_now(event):
@@ -4475,6 +4641,7 @@ func _on_strike_reveal_one_player(event):
 			# Phone layout: the opponent's strike turned face up: the STRIKE banner names it.
 			if phone_layout != null and player == Enums.PlayerId.PlayerId_Opponent:
 				phone_layout.strike_stage.name_opponent_strike(card)
+				phone_layout.strike_stage.show_faceup_eye(card)
 	return SmallNoticeDelay
 
 # Lights up `player`'s strike card(s) (the backlight that marks the card in focus) and turns it
@@ -4497,6 +4664,24 @@ func _on_strike_character_effect(event):
 	# characters: their ability's own strike lines would just repeat it.)
 	if phone_layout != null and phone_layout.hides_character_effect_lines(player):
 		return
+	# (Phone layout: a puppet character's token effects are in the token box.)
+	if phone_layout != null and phone_layout.is_token_effect(player, effect):
+		return
+	# (Phone layout: Tournelouse's strike effects come from his transforms, which his transform box
+	# already lists: they get no bonus box lines.)
+	if phone_layout != null:
+		var deck_of = player_deck if player == Enums.PlayerId.PlayerId_Player else opponent_deck
+		if str(deck_of.get("id", "")) == "tournelouse":
+			return
+	# (Phone layout: what a status badge shows, like Critical Strike, isn't listed.)
+	if phone_layout != null:
+		var had_ann : bool = effect is Dictionary and effect.has("announce_timing")
+		var ann = effect.get("announce_timing") if had_ann else null
+		effect = phone_layout.without_badge_effects(effect)
+		if effect == null:
+			return
+		if had_ann and not effect.has("announce_timing"):
+			effect["announce_timing"] = ann
 	var label_text : String = ""
 	label_text += GameStrings.get_effect_text(effect, false, true, true, "", true)
 	if effect is Dictionary and effect.has("announce_timing"):
@@ -4519,6 +4704,11 @@ func _on_strike_character_effect(event):
 			label_text = "\n".join(lines)
 		_add_bonus_label_text(player, label_text, true)
 		return
+	# (Phone layout: stat changes are in the gems; only the rest is listed, if anything.)
+	if phone_layout != null:
+		label_text = phone_layout.without_stat_parts(label_text)
+		if label_text.strip_edges() == "":
+			return
 	_add_bonus_label_text(player, label_text)
 
 const _ANNOUNCE_PREFIX := {"hit": "Hit:", "after": "After:", "cleanup": "Cleanup:"}
@@ -4558,6 +4748,11 @@ func _add_bonus_label_text(player, new_text : String, is_announcement : bool = f
 func _on_effect_choice(event):
 	var player = event['event_player']
 	if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
+		# (Phone layout: an ability's choice already made with the strike card, e.g. Set face-up)
+		var pre_choice : int = phone_layout.take_strike_choice(game_wrapper.get_decision_info()) if phone_layout != null else -1
+		if pre_choice >= 0 and game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, pre_choice):
+			change_ui_state(UIState.UIState_WaitForGameServer)
+			return
 		if prepared_character_action_data_available("choice"):
 			var choice = prepared_character_action_data['choice']
 			var success = game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, choice)
@@ -4570,6 +4765,10 @@ func _on_effect_choice(event):
 		var extra_choice_text = []
 
 		if event['reason'] == "EffectOrder":
+			# A Hit / Before / After effect that never interacts with the others (gain Advantage, ignore
+			# Armor...) is resolved right away instead of being offered in the order prompt.
+			if _auto_resolve_order_free_effect():
+				return
 			instruction_text = "Select which effect to resolve first:"
 
 			var decision_info = game_wrapper.get_decision_info()
@@ -4582,13 +4781,393 @@ func _on_effect_choice(event):
 				else:
 					extra_choice_text.append("[color=red][lb]FAIL[rb][/color] ")
 
+		# An effect choice where nothing but passing can happen right now (e.g. "discard up to 3
+		# cards" with an empty hand): it passes by itself, without asking.
+		if not event['reason'] in ["EffectOrder", "Duplicate", "Reading"] and _auto_pass_effect_choice():
+			return
+		# (Phone layout: "Boost a card / Pass" is asked as the boost pick itself, one confirmation)
+		if not event['reason'] in ["EffectOrder", "Duplicate", "Reading"] and _phone_boost_choice_as_pick():
+			return
+		# (and "Strike / Pass" outside a boost or strike, like Guile's after Change Cards, as the
+		# strike pick)
+		if not event['reason'] in ["EffectOrder", "Duplicate", "Reading"] and _phone_strike_choice_as_pick():
+			return
 		if event['reason'] == "Duplicate":
 			instruction_text = "Select which effect to copy:"
 		if event['reason'] == "Reading":
 			instruction_text = "You must strike with %s." % event['extra_info']
 		begin_effect_choice(game_wrapper.get_decision_info().choice, instruction_text, extra_choice_text, false)
 	else:
+		# (Phone layout: the opponent's ability offering them a strike, like C. Viper's after a
+		# Continuous Boost: a strike that follows gets the UA star and badge)
+		if phone_layout != null:
+			var odi = game_wrapper.get_decision_info()
+			if odi != null and _is_ability_strike_choice(player, odi.choice):
+				phone_layout.note_ability_strike(1)
 		ai_effect_choice(event)
+
+# Phone layout: an effect choice that is "boost a card (then sustain it)" or Pass (Throw Servant's
+# After) goes straight to choosing the boost, "Please choose a Continuous Boost or cancel": O with a
+# card picked makes the choice and boosts it, X passes. Returns true when it did.
+var phone_boost_choice_pass : int = -1
+# (boost_multiple only for 1 card: Vorhild. Fight's "boost 2" keeps its O / X question.)
+const PHONE_BOOST_PICK_CHOICES := ["boost_then_sustain", "boost_additional", "boost_multiple"]
+func _phone_boost_choice_as_pick() -> bool:
+	if phone_layout == null:
+		return false
+	var di = game_wrapper.get_decision_info()
+	if di == null or di.type != Enums.DecisionType.DecisionType_EffectChoice or not (di.choice is Array) or di.choice.size() != 2:
+		return false
+	var pass_i := -1
+	var boost_i := -1
+	for i in range(2):
+		var e = di.choice[i]
+		if not (e is Dictionary) or e.has("and"):
+			return false
+		var et := str(e.get("effect_type", ""))
+		if et == "pass":
+			pass_i = i
+		elif et in PHONE_BOOST_PICK_CHOICES and int(e.get("amount", 1)) <= 1:
+			boost_i = i
+	if pass_i < 0 or boost_i < 0:
+		return false
+	var e2 : Dictionary = di.choice[boost_i]
+	var zones : Array = e2.get("valid_zones", ["hand"])
+	var limitation := str(e2.get("limitation", ""))
+	var ignore_costs := bool(e2.get("ignore_costs", false))
+	var me = game_wrapper._get_player(Enums.PlayerId.PlayerId_Player)
+	if me == null or not me.can_boost_something(zones, limitation, ignore_costs):
+		return false # (nothing to boost: the plain choice, where boosting just does nothing)
+	var what := "a Boost"
+	if limitation != "" and limitation != "transform":
+		what = "a %s Boost" % limitation.capitalize()
+	phone_boost_choice_pass = pass_i
+	game_wrapper.deferred_boost_choice = boost_i
+	game_wrapper.deferred_boost = []
+	begin_boost_choosing(true, zones, limitation, ignore_costs, 1, "Please choose %s or cancel" % what)
+	return true
+
+# Phone layout: "Strike or Pass" (Guile after Change Cards, Ken's exceeded ACTION) goes straight
+# to choosing the strike card, with X to pass. Only when nothing else can happen between the choice
+# and the strike (no boost or strike in progress). Returns true when it did.
+var phone_strike_choice_pass : int = -1
+func _phone_strike_choice_as_pick() -> bool:
+	if phone_layout == null:
+		return false
+	var di = game_wrapper.get_decision_info()
+	if di == null or di.type != Enums.DecisionType.DecisionType_EffectChoice or not (di.choice is Array) or di.choice.size() != 2:
+		return false
+	var pass_i := -1
+	var strike_i := -1
+	var with_bonus := false
+	for i in range(2):
+		var e = di.choice[i]
+		# (C. Viper exceeded: "use the character bonus, then strike" counts as the strike)
+		var bonus_first := false
+		if e is Dictionary and str(e.get("effect_type", "")) == "set_used_character_bonus" and e.get("and") is Dictionary:
+			for k in e.keys():
+				if not str(k) in ["effect_type", "linked_effect", "and"] and not str(k).begins_with("_"):
+					return false
+			e = e["and"]
+			bonus_first = true
+		if not (e is Dictionary) or e.has("and"):
+			return false
+		for k in e.keys():
+			if str(k) != "effect_type" and not str(k).begins_with("_"):
+				return false # (a strike with extras: wild swing only, EX...: asked as usual)
+		var et := str(e.get("effect_type", ""))
+		if et == "pass" and not bonus_first:
+			pass_i = i
+		elif et == "strike":
+			strike_i = i
+			with_bonus = bonus_first
+	if pass_i < 0 or strike_i < 0:
+		return false
+	# (during a boost too, like C. Viper's after a Continuous Boost: the strike comes once the
+	# boost is done, and the picked card is used then)
+	var lg = phone_layout._local_game()
+	if lg == null or lg.active_strike != null:
+		return false
+	# (a boost that also gives another action, like C. Viper's Stylish: passed without asking, as
+	# that action can be a strike anyway)
+	if lg.active_boost != null and lg.active_boost.card != null \
+			and JSON.stringify(lg.active_boost.card.definition.get("boost", {})).contains("\"bonus_action\""):
+		if game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, pass_i):
+			change_ui_state(UIState.UIState_WaitForGameServer)
+			return true
+		return false
+	phone_strike_choice_pass = pass_i
+	phone_strike_choice_bonus = with_bonus
+	game_wrapper.deferred_strike_choice = strike_i
+	game_wrapper.deferred_strike = []
+	if _is_ability_strike_choice(Enums.PlayerId.PlayerId_Player, di.choice):
+		phone_layout.note_ability_strike(0)
+	begin_strike_choosing(false, true)
+	return true
+
+var phone_strike_choice_bonus : bool = false # (the strike pick's strike uses the character bonus)
+
+# A choice of a character ability (not a card's) that offers a strike: C. Viper's after a
+# Continuous Boost.
+func _is_ability_strike_choice(pid, choices) -> bool:
+	if not (choices is Array):
+		return false
+	var deck : Dictionary = player_deck if pid == Enums.PlayerId.PlayerId_Player else opponent_deck
+	var key := "exceed_ability_effects" if game_wrapper.is_player_exceeded(pid) and deck.has("exceed_ability_effects") else "ability_effects"
+	var want := _choice_norm(choices)
+	if not want.contains("\"strike\""):
+		return false
+	for e in deck.get(key, []):
+		if e is Dictionary and str(e.get("effect_type", "")) == "choice" and str(e.get("timing", "")) != "set_strike":
+			if _choice_norm(e.get("choice", [])) == want:
+				return true
+	return false
+
+# A choice's options as text, for comparing (private "_" keys left out, whole numbers as ints).
+func _choice_norm(v) -> String:
+	if v is Dictionary:
+		var ks : Array = []
+		for k in v.keys():
+			if not str(k).begins_with("_"):
+				ks.append(str(k))
+		ks.sort()
+		var parts : Array = []
+		for k in ks:
+			parts.append("\"%s\":%s" % [k, _choice_norm(v[k])])
+		return "{" + ",".join(parts) + "}"
+	if v is Array:
+		var parts2 : Array = []
+		for x in v:
+			parts2.append(_choice_norm(x))
+		return "[" + ",".join(parts2) + "]"
+	if v is float and v == floorf(v):
+		return str(int(v))
+	if v is String or v is StringName:
+		return "\"%s\"" % v
+	return str(v)
+
+# Effect types, by timing, that change nothing any other effect at that timing checks, and check
+# nothing themselves: when several effects wait to be ordered, these can go first without changing
+# the outcome (see the "Which Hit Effects Care About Order" analysis).
+const ORDER_FREE_EFFECTS := {
+	"hit": [
+		"gain_advantage", "armorup", "lose_all_armor", "ignore_armor", "ignore_guard", "powerup_opponent",
+		"add_boost_to_gauge_on_strike_cleanup", "return_attack_to_hand", "seal_attack_on_cleanup",
+		"sustain_this", "reveal_hand", "attack_does_not_hit", "dodge_at_range", "add_attack_effect",
+		"umina_out_of_mind_hit", "umina_dark_thoughts_hit", "umina_call_of_dreamlands_hit",
+		"choice", "pass", "nothing",
+	],
+	"before": [
+		"gain_advantage", "rangeup", "range_includes_if_moved_past", "armorup", "lose_all_armor",
+		"ignore_armor", "ignore_guard", "dodge_attacks", "attack_does_not_hit",
+		"add_boost_to_gauge_on_strike_cleanup", "add_strike_to_gauge_after_cleanup", "add_attack_effect",
+		"copy_other_after_effect", "revert", "umina_place_opponent_attack_to_dreamlands",
+		"choice", "pass", "nothing",
+	],
+	# (life changes are left out: a gain and a loss of life together could depend on the order)
+	"after": [
+		"gain_advantage", "armorup", "lose_all_armor", "armorup_damage_dealt", "dodge_at_range",
+		"add_boost_to_gauge_on_strike_cleanup", "add_strike_to_gauge_after_cleanup",
+		"add_strike_to_overdrive_after_cleanup", "return_attack_to_hand", "seal_this", "sustain_this",
+		"sustain_all_boosts", "choice", "pass", "nothing",
+		# (Leo's "After: if the opponent is stunned, Exceed": only order-free while no other
+		# waiting effect cares about being exceeded, see _exceed_order_matters)
+		"exceed_now",
+	],
+}
+
+# An effect (with everything chained to it) made only of its timing's ORDER_FREE_EFFECTS, with no
+# condition that another effect could change (only conditions fixed for the strike).
+func _is_order_free_effect(effect, timing : String = "") -> bool:
+	if not (effect is Dictionary):
+		return false
+	if timing == "":
+		timing = str(effect.get("timing", ""))
+	if not ORDER_FREE_EFFECTS.has(timing):
+		return false
+	if not str(effect.get("effect_type", "")) in ORDER_FREE_EFFECTS[timing]:
+		return false
+	if effect.has("condition") and not str(effect["condition"]) in LocalGame.StrikeStaticConditions:
+		return false
+	for key in ["and", "negative_condition_effect", "bonus_effect"]:
+		if effect.get(key) is Dictionary and not _is_order_free_effect(effect[key], timing):
+			return false
+	var options = effect.get("choice")
+	if options is Array:
+		for o in options:
+			if not _is_order_free_effect(o, timing):
+				return false
+	return true
+
+# The "which effect to resolve first" prompt: picks an order-free Hit / Before / After effect (whose condition is
+# met) for the player, when there is one. Returns true when it did.
+func _auto_resolve_order_free_effect() -> bool:
+	var di = game_wrapper.get_decision_info()
+	if di == null or di.type != Enums.DecisionType.DecisionType_ChooseSimultaneousEffect or not (di.choice is Array):
+		return false
+	var met : Array = di.limitation if di.limitation is Array else []
+	for i in range(di.choice.size()):
+		if i < met.size() and not met[i]:
+			continue
+		if _is_order_free_effect(di.choice[i]) and not _exceed_order_matters(di.choice, i):
+			var success = game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, i)
+			if success:
+				change_ui_state(UIState.UIState_WaitForGameServer)
+			return success
+	# An effect whose condition failed (shown as "[FAIL] ...") and that none of the other waiting
+	# effects could make succeed: it is resolved (doing nothing) instead of being offered.
+	for i in range(di.choice.size()):
+		if i >= met.size() or met[i]:
+			continue
+		if _failed_effect_stays_failed(di.choice[i], di.choice, met):
+			var success2 = game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, i)
+			if success2:
+				change_ui_state(UIState.UIState_WaitForGameServer)
+			return success2
+	return false
+
+# Exceeding first could change another waiting effect (one that checks being exceeded, or exceeds
+# or reverts itself): then an effect that exceeds isn't resolved on its own.
+func _exceed_order_matters(choices : Array, i : int) -> bool:
+	if not JSON.stringify(choices[i]).contains("\"exceed_now\""):
+		return false
+	for j in range(choices.size()):
+		if j == i:
+			continue
+		var other := JSON.stringify(choices[j])
+		if other.contains("exceed") or other.contains("revert"):
+			return true
+	return false
+
+# What a condition depends on, for the conditions an ordering prompt can show as failed.
+const CONDITION_DEPENDS_ON := {
+	"range": "pos", "range_greater_or_equal": "pos", "range_multiple": "pos", "range_from_self": "pos",
+	"opponent_at_edge_of_arena": "pos", "at_edge_of_arena": "pos", "opponent_at_max_range": "pos",
+	"opponent_between_buddy": "pos", "buddy_in_opponent_space": "pos", "any_buddy_in_opponent_space": "pos",
+	"not_any_buddy_in_opponent_space": "pos", "any_buddy_in_or_adjacent_opponent_space": "pos",
+	"any_buddy_adjacent_opponent_space": "pos", "on_buddy_space": "pos", "opponent_in_boost_space": "pos",
+	"boost_space_in_range_towards_opponent": "pos", "boost_space_unoccupied": "pos",
+	"buddy_space_unoccupied": "pos", "in_center_three_spaces": "pos", "boost_is_at_specific_range": "pos",
+	"min_spaces_behind_opponent": "pos", "opponent_moved_or_was_moved": "pos", "moved_during_strike": "pos",
+	"opponent_not_moved_this_strike": "pos", "not_moved_self_this_strike": "pos",
+	"buddy_in_play": "pos", "any_buddy_in_play": "pos",
+	"min_cards_in_hand": "hand", "max_cards_in_hand": "hand", "more_cards_than_opponent": "hand",
+	"less_cards_than_opponent": "hand",
+	"min_cards_in_gauge": "gauge",
+	"life_less_than_opponent": "life", "life_equals": "life", "life_equal_or_below": "life",
+	"deck_not_empty": "deck", "top_deck_is_normal_attack": "deck",
+	"min_cards_in_discard": "discard",
+	"boost_in_play": "boosts", "has_any_transform": "transforms", "no_sealed_copy_of_attack": "sealed",
+}
+# Effect types that can change each of those (anything that moves a fighter or a buddy, draws or
+# discards, spends or gains life...).
+const CHANGED_BY := {
+	"pos": ["push", "pull", "advance", "retreat", "close", "push_from_source", "pull_from_source",
+		"move_to_any_space", "push_to_attack_max_range", "pull_not_past", "push_or_pull_to_any_space",
+		"pull_any_number_of_spaces_and_gain_power", "push_to_range", "pull_to_range", "move_to_buddy",
+		"move_to_boost_space", "close_damagetaken", "push_damage_dealt", "move_buddy", "move_any_buddy",
+		"place_buddy_onto_self", "place_buddy_onto_opponent", "place_buddy_in_attack_range",
+		"place_buddy_in_any_space", "place_next_buddy", "swap_buddy", "remove_buddy",
+		"remove_buddy_near_opponent", "place_boost_in_space", "block_opponent_move"],
+	"hand": ["draw", "draw_any_number", "draw_to", "draw_or_discard_to", "discard_random", "discard_to",
+		"discard_hand", "self_discard_choose", "gauge_from_hand", "add_hand_to_gauge", "topdeck_from_hand",
+		"choose_discard", "add_bottom_discard_to_hand", "boost_then_sustain", "play_attack_from_hand",
+		"force_for_effect", "spend_all_force_and_save_amount", "immediate_force_for_armor",
+		"opponent_discard_random", "opponent_discard_choose", "opponent_discard_hand",
+		"name_card_opponent_discards", "choose_opponent_card_to_discard", "opponent_draw_or_discard_to",
+		"opponent_discard_normals_or_reveal", "choose_cards_from_top_deck", "move_random_cards",
+		"return_this_boost_to_hand_strike_effect", "syrus_return_to_hand_until_7", "transform_card_from_hand"],
+	"gauge": ["gauge_for_effect", "force_for_effect", "add_top_deck_to_gauge", "add_top_discard_to_gauge",
+		"add_bottom_discard_to_gauge", "gauge_from_hand", "add_hand_to_gauge", "add_to_gauge_immediately",
+		"add_to_gauge_immediately_mid_strike_undo_effects", "spend_all_gauge_and_save_amount",
+		"specific_card_discard_to_gauge", "choose_discard"],
+	"life": ["spend_life", "take_damage", "gain_life", "gain_life_damage_dealt", "set_life"],
+	"deck": ["draw", "draw_any_number", "draw_to", "add_top_deck_to_gauge", "discard_topdeck",
+		"topdeck_from_hand", "return_attack_to_top_of_deck", "shuffle_sealed_to_deck",
+		"reshuffle_discard_into_deck", "choose_cards_from_top_deck", "boost_then_sustain_topdeck"],
+	"discard": ["discard_random", "discard_to", "discard_hand", "self_discard_choose", "discard_topdeck",
+		"force_for_effect", "gauge_for_effect", "add_top_discard_to_gauge", "add_bottom_discard_to_gauge",
+		"choose_discard", "discard_attack", "reshuffle_discard_into_deck"],
+	"boosts": ["boost_then_sustain", "boost_then_sustain_topdeck", "boost_then_sustain_topdiscard",
+		"boost_this_then_sustain", "discard_continuous_boost", "return_this_boost_to_hand_strike_effect",
+		"seal_this_boost", "move_continuous_boosts", "add_boost_to_overdrive_during_strike_immediately"],
+	"transforms": ["transform_card_from_hand", "seal_transform_for_powerup"],
+	"sealed": ["seal_this", "seal_this_boost", "shuffle_sealed_to_deck"],
+}
+
+# A failed effect in the ordering prompt that can't succeed later in this step: its condition is one
+# CONDITION_DEPENDS_ON knows, and no other waiting effect whose condition is met can change what it
+# depends on (an effect that makes you lose life can still turn "less life than the opponent" on).
+# Effect types that move the opponent (Mole Knight's Burrow can only open up if they're moved off it).
+const MOVES_OPPONENT := ["push", "pull", "push_from_source", "pull_from_source", "pull_not_past",
+	"push_or_pull_to_any_space", "pull_any_number_of_spaces_and_gain_power", "push_to_range", "pull_to_range",
+	"push_to_attack_max_range", "push_damage_dealt"]
+
+func _failed_effect_stays_failed(effect, all_choices : Array, met : Array) -> bool:
+	if not (effect is Dictionary):
+		return false
+	# Moving to a buddy's space (Mole Knight's Burrow) while the opponent stands on it: it stays
+	# failed unless another waiting effect moves the opponent.
+	if str(effect.get("condition", "")) == "buddy_space_unoccupied":
+		var me = game_wrapper._get_player(Enums.PlayerId.PlayerId_Player)
+		var opp = game_wrapper._get_player(Enums.PlayerId.PlayerId_Opponent)
+		var bloc = me.get_buddy_location() if me != null else -1
+		if opp != null and bloc is int and bloc >= 0 and opp.is_in_location(bloc):
+			for j in range(all_choices.size()):
+				if j < met.size() and met[j] and _effect_uses_any(all_choices[j], MOVES_OPPONENT):
+					return false
+			return true
+	var dep := str(CONDITION_DEPENDS_ON.get(str(effect.get("condition", "")), ""))
+	if dep == "":
+		return false
+	var changers : Array = CHANGED_BY.get(dep, [])
+	for j in range(all_choices.size()):
+		if j >= met.size() or not met[j]:
+			continue
+		if _effect_uses_any(all_choices[j], changers):
+			return false
+	return true
+
+# Whether an effect, or anything chained to it or offered by it, is one of `types`.
+func _effect_uses_any(effect, types : Array) -> bool:
+	if not (effect is Dictionary):
+		return false
+	if str(effect.get("effect_type", "")) in types:
+		return true
+	for key in ["and", "negative_condition_effect", "bonus_effect", "per_force_effect", "overall_effect",
+			"per_gauge_effect", "added_effect"]:
+		if effect.get(key) is Dictionary and _effect_uses_any(effect[key], types):
+			return true
+	var options = effect.get("choice")
+	if options is Array:
+		for o in options:
+			if _effect_uses_any(o, types):
+				return true
+	return false
+
+# The player's effect choice has a Pass option and every other option can't happen right now:
+# Pass is chosen for them. Returns true when it did.
+func _auto_pass_effect_choice() -> bool:
+	var di = game_wrapper.get_decision_info()
+	if di == null or di.type != Enums.DecisionType.DecisionType_EffectChoice or not (di.choice is Array):
+		return false
+	if di.multiple_choice_amount > 1:
+		return false
+	var pass_index := -1
+	for i in range(di.choice.size()):
+		var c = di.choice[i]
+		if not (c is Dictionary):
+			return false
+		if str(c.get("effect_type", "")) == "pass" and not c.has("and"):
+			pass_index = i
+		elif game_wrapper.is_choice_option_available(Enums.PlayerId.PlayerId_Player, c):
+			return false
+	if pass_index < 0:
+		return false
+	var success = game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, pass_index)
+	if success:
+		change_ui_state(UIState.UIState_WaitForGameServer)
+	return success
 
 func _on_effect_do_strike(event):
 	var player = event['event_player']
@@ -4674,6 +5253,13 @@ func _on_force_for_effect(event):
 	var player = event['event_player']
 	var effect = game_wrapper.get_decision_info().effect
 	if player == Enums.PlayerId.PlayerId_Player  and not observer_mode:
+		# (Phone layout: paid for along with the strike card, e.g. a UA: answered with those cards)
+		var prepaid_f = phone_layout.take_strike_prepay(effect, "force") if phone_layout != null else null
+		if prepaid_f != null:
+			var okf : bool = game_wrapper.submit_force_for_effect(Enums.PlayerId.PlayerId_Player, prepaid_f, false, prepaid_f.is_empty())
+			if okf:
+				change_ui_state(UIState.UIState_WaitForGameServer)
+				return
 		if prepared_character_action_data_available("force_for_effect"):
 			var card_ids = prepared_character_action_data['force_ids']
 			var ultras_as_single = prepared_character_action_data['treat_ultras_as_single_force']
@@ -4706,6 +5292,12 @@ func _on_gauge_for_effect(event):
 	var player = event['event_player']
 	var effect = game_wrapper.get_decision_info().effect
 	if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
+		# (Phone layout: paid for along with the strike card, e.g. Critical: answered with that gauge)
+		var prepaid_g = phone_layout.take_strike_prepay(effect, "gauge") if phone_layout != null else null
+		if prepaid_g != null:
+			if game_wrapper.submit_gauge_for_effect(Enums.PlayerId.PlayerId_Player, prepaid_g):
+				change_ui_state(UIState.UIState_WaitForGameServer)
+				return
 		if prepared_character_action_data_available("gauge_for_effect"):
 			var card_ids = prepared_character_action_data['gauge_ids']
 			var success = game_wrapper.submit_gauge_for_effect(Enums.PlayerId.PlayerId_Player, card_ids)
@@ -4947,6 +5539,9 @@ var events_ahead : Array = []
 
 func _handle_events(events):
 	var delay = 0
+	# (The phone layout may reorder events for display, e.g. a mulligan's returns before its draws.)
+	if phone_layout != null:
+		events = phone_layout.reorder_events_for_display(events)
 	for event_index in range(events.size()):
 		var event = events[event_index]
 		_log_event(event)
@@ -5194,6 +5789,10 @@ func _handle_events(events):
 				printlog("ERROR: UNHANDLED EVENT")
 				assert(false)
 
+		# Phone layout: cards drawn into a hand (or put back into the deck, as in a mulligan)
+		# go one at a time: a short pause before the next card of the same kind.
+		if delay == 0 and phone_layout != null and event_index + 1 < events.size():
+			delay = phone_layout.one_at_a_time_gap(event, events[event_index + 1])
 		# If a UI animation needs to play or pause events,
 		# break off the remaining events and handle them later.
 		if delay != 0:
@@ -5238,7 +5837,7 @@ func _update_buttons(no_number_picker_update : bool = false):
 			var boost_action = _wrap_with_show_infusion_decision_before_action(_wrap_with_confirmation("Boost", _on_boost_button_pressed), "Boost")
 			button_choices.append({ "text": "Boost" + ex_transform_text, "action": boost_action, "disabled": not (game_wrapper.can_do_boost(Enums.PlayerId.PlayerId_Player) or ex_transform_available) })
 			var turn_strike_action : Callable = _on_strike_button_pressed
-			if _should_warn_about_skipping_strike_character_action():
+			if _should_warn_about_skipping_strike_character_action() and not (phone_layout != null and phone_layout.STRIKE_ACTION_AS_OPTION):
 				turn_strike_action = _wrap_with_skipped_character_action_confirmation(_on_strike_button_pressed)
 			button_choices.append({ "text": "Strike", "action": turn_strike_action, "disabled": not game_wrapper.can_do_strike(Enums.PlayerId.PlayerId_Player) })
 			for i in range(game_wrapper.get_player_character_action_count(Enums.PlayerId.PlayerId_Player)):
@@ -5368,8 +5967,15 @@ func _update_buttons(no_number_picker_update : bool = false):
 			instructions_pay_alternative_life_cost = 0
 			instructions_face_attack_card = null
 			var shortcut_strike_action : Callable = _wrap_with_confirmation(strike_text, _on_shortcut_strike_pressed, true)
-			if _should_warn_about_skipping_strike_character_action():
+			if _should_warn_about_skipping_strike_character_action() and not (phone_layout != null and phone_layout.STRIKE_ACTION_AS_OPTION):
 				shortcut_strike_action = _wrap_with_skipped_character_action_confirmation(_on_shortcut_strike_pressed)
+			elif phone_layout != null:
+				# Phone: straight into the strike pick with the card(s) still picked, so the card, EX,
+				# a wild swing and the strike's extras (Critical...) can be chosen before O.
+				var plain_strike : Callable = shortcut_strike_action
+				shortcut_strike_action = func():
+					if not phone_layout._strike_pick_with_selected():
+						plain_strike.call()
 			button_choices.append({ "text": strike_text, "action": shortcut_strike_action, "disabled": not can_strike or not game_wrapper.can_do_strike(Enums.PlayerId.PlayerId_Player) })
 			var shortcut_boost_action = _wrap_with_show_infusion_decision_before_action(_wrap_with_confirmation(boost_text, _on_shortcut_boost_pressed, true), "Boost", true)
 			button_choices.append({ "text": boost_text, "action": shortcut_boost_action,
@@ -5572,7 +6178,7 @@ func _update_buttons(no_number_picker_update : bool = false):
 		if "_choice_disabled" in choice and choice["_choice_disabled"]:
 			disabled = true
 		if game_wrapper.get_decision_info().type == Enums.DecisionType.DecisionType_EffectChoice:
-			disabled = disabled or not game_wrapper._get_player(Enums.PlayerId.PlayerId_Player).can_choose_effect(choice)
+			disabled = disabled or not game_wrapper.is_choice_option_available(Enums.PlayerId.PlayerId_Player, choice)
 
 		if "_choice_func" in choice:
 			button_choices.append({ "text": card_text, "action": choice["_choice_func"], "disabled": disabled })
@@ -5705,8 +6311,10 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 		card_ids.append(card.card_id)
 	# Phone layout: a continuous boost whose card has reached the boost box but hasn't finished
 	# resolving there yet already shows, as it will in the box.
+	var resolving_ids : Array = [] # (continuous boosts still resolving)
 	if phone_layout != null:
 		for pending in phone_layout.pending_boost_cards(0 if player_id == Enums.PlayerId.PlayerId_Player else 1):
+			resolving_ids.append(pending.card_id)
 			if not pending.card_id in card_ids:
 				card_ids.append(pending.card_id)
 	var transform_effects = []
@@ -5736,13 +6344,22 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 	var tournelouse_normal_transform_total = 0
 	for card_id in card_ids:
 		var card = card_db.get_card(card_id)
+		if game_wrapper.is_card_in_sealed(player_id, card_id):
+			continue # (skipped below too)
 		if card.definition['type'] == "normal" and card.definition.has("replaced_boost") and card.definition['boost']['boost_type'] == "transform":
 			tournelouse_normal_transform_total += 1
 	var tournelouse_normal_transform_count = 0
+	# Phone layout: each boost's own lines (each boost can get a box of its own), and the lines
+	# that belong to no boost (Minato's Awakening...).
+	var boost_sections : Array = []
+	var misc_normal_effect_count : int = normal_effects.size()
 	for card_id in card_ids:
 		var card = card_db.get_card(card_id)
 		if game_wrapper.is_card_in_sealed(player_id, card_id):
 			# Skip cards that are moving out of the boost area.
+			continue
+		# Phone layout: a boost set in a space (Web Trap, Dissolve...) is listed in the token box.
+		if phone_layout != null and phone_layout.is_token_boost(card.definition):
 			continue
 		var add_to_effects = normal_effects
 		if card.definition['boost']['boost_type'] == "immediate":
@@ -5781,15 +6398,34 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 			boost_effects = phone_layout.rename_boost_card_refs(boost_effects, card.definition)
 			status_badges.merge(card_badges, true)
 		# (Phone layout: a boost giving several actions shows "Actions left:" and its circles.)
+		var section_name := str(card.definition['boost'].get('display_name', card.definition.get('display_name', "")))
 		if phone_layout != null and phone_layout.multi_action_amount(card.definition) > 0:
 			printed_boost_lines.append(phone_layout.actions_left_line(summary_side, phone_layout.multi_action_amount(card.definition)))
+			boost_sections.append({"card_id": card_id, "name": section_name, "lines": [printed_boost_lines[-1]]})
 			multi_action_boost_shown = true
 			continue
 		# (The phone layout shows some boosts in their card's own wording.)
 		var printed_boost : String = phone_layout.boost_text_override(card.definition, true, summary_side) if phone_layout != null else ""
 		if printed_boost != "":
 			printed_boost_lines.append(phone_layout.phrase_boost_text(printed_boost, str(card.definition['boost'].get('display_name', ""))))
+			boost_sections.append({"card_id": card_id, "name": section_name, "lines": [printed_boost_lines[-1]]})
 			continue
+		# Phone layout: while a continuous boost is still resolving, its one-time effects that
+		# depend on your state ("Now: if your life is 15 or lower, take a bonus action") show too, as
+		# they apply now (like an instant boost's text while it resolves); ones that don't apply
+		# are left out.
+		if phone_layout != null and card_id in resolving_ids:
+			for now_effect in boost_effects:
+				if now_effect.get('timing', "") != "now" or not str(now_effect.get("condition", "")) in STATE_CONDITIONS:
+					continue
+				var now_applies = _effect_as_it_applies_now(now_effect, summary_player)
+				if now_applies != null:
+					now_applies.erase("override_description") # (its wording names the condition)
+					now_applies.erase("negative_condition_effect")
+					if str(now_applies.get("effect_type", "")) == "take_bonus_actions" and int(now_applies.get("amount", 1)) == 1 \
+							and not now_applies.has("and"):
+						now_applies["override_description"] = "[b]Now:[/b] Take another action"
+					add_to_effects.append(now_applies)
 		for effect in boost_effects:
 			if effect['timing'] != "now" or effect['effect_type'] in ["force_costs_reduced_passive", "ignore_push_and_pull_passive_bonus", "add_passive", "reduce_opponent_prepare_draw", "generate_free_force", "gauge_costs_reduced_passive", "umina_spiraling_descent"]:
 				if effect['timing'] != "discarded":
@@ -5797,12 +6433,26 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 						continue
 					var effect_to_add = effect
 					if is_tournelouse_normal_transform:
+						# One line for all of them, its amount totalled ("+3 Power" for three).
 						effect_to_add = effect.duplicate(true)
-						effect_to_add["and"] = {
-							"condition": "count_numbers",
-							"condition_amount": tournelouse_normal_transform_count,
-							"effect_type": StrikeEffects.Nothing
-						}
+						if effect_to_add.get("amount") is int or effect_to_add.get("amount") is float:
+							effect_to_add["amount"] = int(effect_to_add["amount"]) * tournelouse_normal_transform_count
+						elif tournelouse_normal_transform_count > 1:
+							effect_to_add["and"] = {
+								"condition": "count_numbers",
+								"condition_amount": tournelouse_normal_transform_count,
+								"effect_type": StrikeEffects.Nothing
+							}
+					# Phone layout: a boost whose bonus depends on your state right now (your life,
+					# Exceed, hand size...) shows the bonus as it applies now (Edge of Death: "+1
+					# Power", ", +1 Speed" too while exceeded); nothing applying shows it greyed.
+					if phone_layout != null:
+						var applies = _effect_as_it_applies_now(effect_to_add, summary_player)
+						if applies == null:
+							effect_to_add = {"override_description": "[color=gray]%s[/color]" % GameStrings.get_effect_text(effect_to_add),
+									"timing": effect_to_add.get("timing", "")}
+						else:
+							effect_to_add = applies
 					add_to_effects.append(effect_to_add)
 		# Phone layout: a boost that would leave no text in the boost box (its effects went into
 		# status badges or stat gems, or it has nothing ongoing to list) shows its name instead.
@@ -5815,7 +6465,9 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 				if phone_layout.boost_text_shows(GameStrings.get_effect_text(shown_effect)):
 					has_text = true
 					break
-			if not has_text:
+			# (not for Tournelouse's Normals played as transforms: they share one "+N Power" line,
+			# and a Normal's own name, like "Block", means nothing in his transform box)
+			if not has_text and not is_tournelouse_normal_transform:
 				add_to_effects.append({"override_description": "[b]%s[/b]" % str(card.definition['boost'].get('display_name', card.definition.get('display_name', "")))})
 			else:
 				# "Start:" for start-of-turn triggers; the boost's own name where it refers to itself.
@@ -5824,12 +6476,22 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 					var fx = add_to_effects[i]
 					if fx.get('hide_effect', false):
 						continue
-					var phrased : String = phone_layout.phrase_boost_text(GameStrings.get_effect_text(fx), self_name)
+					var phrased : String = phone_layout.tidy_boost_line(phone_layout.phrase_boost_text(GameStrings.get_effect_text(fx), self_name), card.definition)
 					var replaced : Dictionary = {"override_description": phrased}
 					for keep in ["effect_type", "timing", "card_id"]:
 						if fx.has(keep):
 							replaced[keep] = fx[keep]
 					add_to_effects[i] = replaced
+			var section_lines : Array = []
+			for i in range(effects_before, add_to_effects.size()):
+				var sfx = add_to_effects[i]
+				if sfx.get('hide_effect', false):
+					continue
+				var stxt : String = GameStrings.get_effect_text(sfx)
+				if is_same(add_to_effects, transform_effects):
+					stxt = "[color=purple][TF][/color] " + stxt
+				section_lines.append(stxt)
+			boost_sections.append({"card_id": card_id, "name": section_name, "lines": section_lines})
 
 	if phone_layout != null:
 		# The other player's boosts that affect both players (Faust's Donut, Meteors...).
@@ -5840,6 +6502,14 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 		var actions_line : String = phone_layout.active_actions_line(summary_side)
 		if actions_line != "":
 			printed_boost_lines.push_front(actions_line)
+	var misc_lines : Array = []
+	if phone_layout != null:
+		for shared_line in phone_layout.shared_boost_lines(summary_side):
+			misc_lines.append(shared_line)
+		if not multi_action_boost_shown:
+			var actions_line2 : String = phone_layout.active_actions_line(summary_side)
+			if actions_line2 != "":
+				misc_lines.push_front(actions_line2)
 	var boost_summary = ""
 	for line in printed_boost_lines:
 		boost_summary += line + "\n"
@@ -5852,22 +6522,27 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 				renea_facedown_count += 1
 	if renea_facedown_count > 0:
 		boost_summary += "[color=gray]? Face-down boost x %d[/color]\n" % renea_facedown_count
+		misc_lines.append("[color=gray]? Face-down boost x %d[/color]" % renea_facedown_count)
 	# Head with once-per-game mechanic tracking
 	var non_exceed_overdrive_active = game_wrapper.non_exceed_overdrive_active(player_id)
 	if non_exceed_overdrive_active:
 		boost_summary += "[color=cyan]Overdrive Active![/color]\n"
+		misc_lines.append("[color=cyan]Overdrive Active![/color]")
 
 	var once_per_game_mechanic = game_wrapper.get_once_per_game_mechanic_name(player_id)
 	if once_per_game_mechanic:
 		var once_per_game_mechanic_available = game_wrapper.get_once_per_game_mechanic_available(player_id)
 		if once_per_game_mechanic_available:
 			boost_summary += "[color=gold](%s Available!)[/color]\n" % once_per_game_mechanic
+			misc_lines.append("[color=gold](%s Available!)[/color]" % once_per_game_mechanic)
 		else:
 			boost_summary += "[color=gray](%s Used)[/color]\n" % once_per_game_mechanic
+			misc_lines.append("[color=gray](%s Used)[/color]" % once_per_game_mechanic)
 
 	# Infusion
 	if game_wrapper.is_player_infused(player_id):
 		boost_summary += "[color=sky_blue]Infused![/color]\n"
+		misc_lines.append("[color=sky_blue]Infused![/color]")
 
 	# normal effects / transforms
 
@@ -5891,11 +6566,30 @@ func update_boost_summary(player_id, boosts_card_holder, boost_box):
 		if must_set_from_boost or may_set_from_boost:
 			var attack_name = card.definition['display_name']
 			boost_summary += "[color=green](Can set %s as attack!)[/color]\n" % attack_name
+			for sec in boost_sections:
+				if sec["card_id"] == card_id:
+					sec["lines"].append("[color=green](Can set %s as attack!)[/color]" % attack_name)
 	if phone_layout != null:
 		# (stat changes added up on the first line; an instant boost being resolved on top)
 		boost_summary = phone_layout.combine_stat_lines(boost_summary, summary_side)
 		boost_summary = boost_summary.replace(" to gauge", " to Gauge")
 		var resolving : String = phone_layout.resolving_boost_text(summary_side)
+		# (lines that belong to no boost: Minato's Awakening...)
+		for mi in range(mini(misc_normal_effect_count, normal_effects.size())):
+			if not normal_effects[mi].get('hide_effect', false):
+				misc_lines.append(GameStrings.get_effect_text(normal_effects[mi]))
+		# (Season 2: transforms are listed in their own box, without the [TF] marker)
+		var boost_only : Array = []
+		var transform_lines : Array = []
+		for sec in boost_sections:
+			var sec_card = card_db.get_card(sec["card_id"])
+			if sec_card != null and phone_layout.is_transform_def(sec_card.definition):
+				for ln in sec["lines"]:
+					transform_lines.append(str(ln).replace("[color=purple][TF][/color] ", ""))
+			else:
+				boost_only.append(sec)
+		phone_layout.set_transform_lines(summary_side, transform_lines)
+		phone_layout.set_boost_sections(summary_side, boost_only, misc_lines, resolving)
 		if resolving != "":
 			boost_summary = resolving + ("\n" + boost_summary if boost_summary != "" else "")
 		boost_summary = phone_layout.color_stat_text(boost_summary)
@@ -6124,7 +6818,7 @@ func can_press_ok():
 				else:
 					return get_gauge_generated() >= select_card_require_min and get_gauge_generated() <= select_card_require_max
 			UISubState.UISubState_SelectCards_PlayBoost:
-				return selected_cards_between_min_and_max()
+				return selected_cards_between_min_and_max() or is_ex_transform_pair(selected_cards)
 			UISubState.UISubState_SelectCards_ForceForBoost:
 				return can_selected_cards_pay_force(select_card_require_force)
 			UISubState.UISubState_SelectCards_GaugeForBoost:
@@ -6928,7 +7622,10 @@ func _on_instructions_ok_button_pressed(index : int):
 				success = game_wrapper.submit_mulligan(Enums.PlayerId.PlayerId_Player, selected_card_ids)
 			UISubState.UISubState_SelectCards_PlayBoost:
 				var logic_card = game_wrapper.get_card_database().get_card(single_card_id)
-				var play_as_transform = acts_as_transform_card(single_card_id, select_boost_options['limitation'])
+				var ex_pair_id := -1
+				if is_ex_transform_pair(selected_cards) and not select_boost_options['limitation']:
+					ex_pair_id = selected_cards[1].card_id
+				var play_as_transform = ex_pair_id != -1 or acts_as_transform_card(single_card_id, select_boost_options['limitation'])
 				var facedown_override = null
 				if not play_as_transform and not select_boost_options['limitation']:
 					var boost_or_transform = await _get_tournelouse_boost_or_transform_choice(single_card_id)
@@ -6944,7 +7641,9 @@ func _on_instructions_ok_button_pressed(index : int):
 						facedown_override = placement_choice == 1
 				if play_as_transform:
 					var ex_transform_id = -1
-					if select_boost_options['limitation'] != "transform":
+					if ex_pair_id != -1:
+						ex_transform_id = ex_pair_id
+					elif select_boost_options['limitation'] != "transform":
 						ex_transform_id = game_wrapper.get_ex_transform_copy(Enums.PlayerId.PlayerId_Player, single_card_id)
 					var infusion_cost = stored_infusion_cost
 					stored_infusion_cost = null
@@ -7061,6 +7760,37 @@ func _on_instructions_cancel_button_pressed():
 		can_seal_for_force = false
 		can_seal_for_gauge = false
 
+	# (Phone layout: cancelling the strike pick of a "Strike or Pass" choice passes it)
+	if phone_strike_choice_pass >= 0 and ui_state == UIState.UIState_SelectCards \
+			and ui_sub_state == UISubState.UISubState_SelectCards_StrikeCard:
+		deselect_all_cards()
+		close_popout()
+		var spass := phone_strike_choice_pass
+		phone_strike_choice_pass = -1
+		phone_strike_choice_bonus = false
+		game_wrapper.deferred_strike_choice = -1
+		game_wrapper.deferred_strike = []
+		if game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, spass):
+			popout_instruction_info = null
+			change_ui_state(UIState.UIState_WaitForGameServer)
+		_update_buttons()
+		return
+
+	# (Phone layout: cancelling the boost pick of a "boost a card or Pass" choice passes it)
+	if phone_boost_choice_pass >= 0 and ui_state == UIState.UIState_SelectCards \
+			and ui_sub_state == UISubState.UISubState_SelectCards_PlayBoost:
+		deselect_all_cards()
+		close_popout()
+		var pass_choice := phone_boost_choice_pass
+		phone_boost_choice_pass = -1
+		game_wrapper.deferred_boost_choice = -1
+		game_wrapper.deferred_boost = []
+		if game_wrapper.submit_choice(Enums.PlayerId.PlayerId_Player, pass_choice):
+			popout_instruction_info = null
+			change_ui_state(UIState.UIState_WaitForGameServer)
+		_update_buttons()
+		return
+
 	if preparing_character_action:
 		deselect_all_cards()
 		close_popout()
@@ -7145,7 +7875,7 @@ func _on_instructions_cancel_button_pressed():
 				var limitation = select_boost_options["limitation"]
 				var ignore_costs = select_boost_options["ignore_costs"]
 				var boost_amount = select_boost_options["boost_amount"]
-				begin_boost_choosing(can_cancel, valid_zones, limitation, ignore_costs, boost_amount)
+				begin_boost_choosing(can_cancel, valid_zones, limitation, ignore_costs, boost_amount, select_boost_options.get("instructions", ""))
 			else:
 				stored_infusion_cost = null
 				change_ui_state(UIState.UIState_PickTurnAction, UISubState.UISubState_None)
@@ -7158,7 +7888,7 @@ func _on_instructions_cancel_button_pressed():
 				var limitation = select_boost_options["limitation"]
 				var ignore_costs = select_boost_options["ignore_costs"]
 				var boost_amount = select_boost_options["boost_amount"]
-				begin_boost_choosing(can_cancel, valid_zones, limitation, ignore_costs, boost_amount)
+				begin_boost_choosing(can_cancel, valid_zones, limitation, ignore_costs, boost_amount, select_boost_options.get("instructions", ""))
 			else:
 				stored_infusion_cost = null
 				change_ui_state(UIState.UIState_PickTurnAction, UISubState.UISubState_None)
@@ -7284,6 +8014,8 @@ func _on_shortcut_strike_pressed():
 
 func _on_shortcut_boost_pressed():
 	var card_id : int = selected_cards[0].card_id
+	# (two copies of a transform card selected: an EX Transform with those two)
+	var ex_pair_id : int = selected_cards[1].card_id if is_ex_transform_pair(selected_cards) else -1
 	deselect_all_cards()
 
 	# Renea: the Briefcase may only be boosted from once per turn.
@@ -7295,7 +8027,7 @@ func _on_shortcut_boost_pressed():
 	var success = false
 
 	var logic_card = game_wrapper.get_card_database().get_card(card_id)
-	var play_as_transform = logic_card.definition['boost']['boost_type'] == "transform"
+	var play_as_transform = logic_card.definition['boost']['boost_type'] == "transform" or ex_pair_id != -1
 	if not play_as_transform:
 		var boost_or_transform = await _get_tournelouse_boost_or_transform_choice(card_id)
 		if boost_or_transform == -1:
@@ -7310,7 +8042,7 @@ func _on_shortcut_boost_pressed():
 		if placement_choice >= 0:
 			facedown_override = placement_choice == 1
 	if play_as_transform:
-		var ex_transform_id = game_wrapper.get_ex_transform_copy(Enums.PlayerId.PlayerId_Player, card_id)
+		var ex_transform_id = ex_pair_id if ex_pair_id != -1 else game_wrapper.get_ex_transform_copy(Enums.PlayerId.PlayerId_Player, card_id)
 		var infusion_cost = stored_infusion_cost
 		stored_infusion_cost = null
 		success = game_wrapper.submit_boost(Enums.PlayerId.PlayerId_Player, card_id, [ex_transform_id], false, 0, [], null, infusion_cost)

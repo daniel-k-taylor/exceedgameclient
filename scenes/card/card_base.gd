@@ -117,6 +117,9 @@ var questioneye_texture : Texture2D
 var topdeck_texture : Texture2D
 
 const DRAW_ANIMATION_LENGTH = 0.5
+# Phone: a drawn card flies deck to hand in this long (real seconds, at Normal animation speed),
+# face up from the start (no flip).
+const PHONE_DRAW_SECONDS = 0.2
 const FOCUS_ANIMATION_LENGTH = 0.1
 # Phone: cards moving to a zone (discard pile, gauge, boost box, strike area...) take a little
 # longer, and fly over everything else on the screen except the help screen and the menu.
@@ -124,7 +127,13 @@ const PHONE_ZONE_ANIMATION_LENGTH = 0.3
 const PHONE_ZONE_FLIGHT_Z = 85 # (help screen: 90; hamburger menu: its own canvas layer)
 
 # Called when the node enters the scene tree for the first time.
+# Phone layout: called (deferred) for every card made while the phone layout is on (it gives
+# the card its rounded corners).
+static var phone_card_ready_hook : Callable = Callable()
+
 func _ready():
+	if phone_mode and phone_card_ready_hook.is_valid():
+		phone_card_ready_hook.call_deferred(self)
 	flip_card_to_front(false)
 	set_hover_visible(false)
 	remaining_count_obj.visible = false
@@ -224,18 +233,34 @@ func flip_card_to_front(front):
 # card's fixed position in its character's special/ultra list, so it never
 # changes between matches. Hidden while the card is face down.
 var badge_text : String = ""
+# Season 4 cards: how far right (card-local x, the card edge is at 125) the right marker sits.
+const S4_RIGHT_BADGE_X := 106.0
+# Season 8: the left marker, in the corner clear of the Range gem (card-local pixels).
+# Season 2: the left marker (card-local pixels): specials in the corner, ultras between the gauge
+# cost and the card name.
+const S2_SPECIAL_LEFT_X := -108.0
+const S2_SPECIAL_LEFT_Y := -156.0
+const S2_ULTRA_LEFT_X := -98.0
+const S8_LEFT_BADGE_X := -110.0
+const S8_LEFT_BADGE_Y := -161.0
 var badge_color : Color = Color.WHITE
 
 var badge_s6 : bool = false
 var badge_s3 : bool = false
 var badge_s1 : bool = false
+var badge_s4 : bool = false
+var badge_s8 : bool = false
+var badge_s2 : bool = false
 
-func set_badge(text : String, color : Color, s6 : bool = false, s3 : bool = false, s1 : bool = false) -> void:
+func set_badge(text : String, color : Color, s6 : bool = false, s3 : bool = false, s1 : bool = false, s4 : bool = false, s8 : bool = false, s2 : bool = false) -> void:
 	badge_text = text
 	badge_color = color
 	badge_s6 = s6
 	badge_s3 = s3
 	badge_s1 = s1
+	badge_s4 = s4
+	badge_s8 = s8
+	badge_s2 = s2
 	if text != "":
 		var font : Font = load("res://scenes/game/badge_font.gd").make_font()
 		# Positions are in card-local pixels (origin = card centre).
@@ -264,6 +289,29 @@ func set_badge(text : String, color : Color, s6 : bool = false, s3 : bool = fals
 			outline = 5
 			left_pos = Vector2(-110.0, -152.0)
 			right_pos = Vector2(110.0, -152.0)
+		elif s4:
+			# Season 4: the right marker sits out past the end of the card name (and specials'
+			# numerals are a little smaller).
+			if not is_ultra:
+				font_size = int(round(font_size * 0.85 * 0.8)) # (20% smaller numerals)
+				outline = 7
+			right_pos = Vector2(S4_RIGHT_BADGE_X, anchor.y)
+		elif s2:
+			# Season 2: specials' numerals smaller, in the top-left corner clear of the card name;
+			# ultras' Greek letter a little left, between the gauge cost and the name.
+			if not is_ultra:
+				font_size = int(round(font_size * 0.6))
+				outline = 5
+				left_pos = Vector2(S2_SPECIAL_LEFT_X, S2_SPECIAL_LEFT_Y)
+			else:
+				left_pos = Vector2(S2_ULTRA_LEFT_X, anchor.y)
+		elif s8:
+			# Season 8: the Range gem sits in the top-left corner. The left marker goes into the
+			# corner above and left of it (numerals smaller; Greek letters keep their size).
+			if not is_ultra:
+				font_size = int(round(font_size * 0.6))
+				outline = 5
+			left_pos = Vector2(S8_LEFT_BADGE_X, S8_LEFT_BADGE_Y)
 		elif not is_ultra and s1:
 			# Season 1 specials: smaller markers, tucked into the very top corners, clear of the name.
 			font_size = int(round(font_size * 0.6))
@@ -308,31 +356,106 @@ func set_stun(stun_visible):
 	if not phone_mode:
 		stun_indicator.visible = stun_visible
 		return
-	# Phone: an onyx STUNNED badge across the middle of the card instead of the red X.
+	# Phone: an onyx STUNNED badge in the card's badge stack instead of the red X.
 	stun_indicator.visible = false
+	_bonus_on["stun"] = stun_visible
 	if stun_visible:
 		if _stun_badge == null or not is_instance_valid(_stun_badge):
 			_stun_badge = load("res://scenes/game/stun_badge.gd").new()
 			$CardFocusFeatures.add_child(_stun_badge)
-			_stun_badge.size = Vector2(236, 64)
-			_stun_badge.position = -_stun_badge.size / 2.0
+			_stun_badge.size = PHONE_BADGE_SIZE
+			_bonus_badges["stun"] = _stun_badge
 		elif _stun_badge.visible and _stun_badge.modulate.a > 0.9:
+			_restack_bonus_badges("")
 			return
+		_stun_badge.position = _bonus_badge_spot("stun")
 		_stun_badge.slam_in()
 	elif _stun_badge != null and is_instance_valid(_stun_badge) and _stun_badge.visible:
 		_stun_badge.fade_out()
+	_restack_bonus_badges("stun")
 
 func set_ex(ex_visible):
-	bonus_ex.visible = ex_visible
+	if not phone_mode:
+		bonus_ex.visible = ex_visible
+		return
+	# Phone: the EX badge in the card's badge stack instead of the blue EX.
+	bonus_ex.visible = false
+	_set_phone_bonus_badge("ex", ex_visible)
 
 func set_wild(wild_visible):
-	bonus_wild.visible = wild_visible
+	if not phone_mode:
+		bonus_wild.visible = wild_visible
+		return
+	# Phone: the WILD SWING badge in the card's badge stack instead of the WILD text.
+	bonus_wild.visible = false
+	_set_phone_bonus_badge("wild_swing", wild_visible)
+
+# Phone: a strike card's badges (WILD SWING, EX, CRITICAL, INFUSED, STUNNED), all one size, centred
+# across the card and stacked up from the top edge of the plate's metal pocket (the first one sits
+# on it, the next above it...).
+const PHONE_BADGE_SIZE := Vector2(230, 56)
+const PHONE_BADGE_GAP := 6.0
+const PHONE_BONUS_BADGES := {
+	"wild_swing": "res://scenes/game/wild_swing_badge.gd",
+	"ex": "res://scenes/game/ex_badge.gd",
+	"critical": "res://scenes/game/critical_badge.gd",
+	"infused": "res://scenes/game/infused_badge.gd",
+	"stun": "res://scenes/game/stun_badge.gd",
+}
+const PHONE_BONUS_ORDER := ["wild_swing", "ex", "critical", "infused", "stun"] # (bottom to top)
+# Where the stack starts, in the card's own units below its centre: the pocket's top edge (set by
+# StrikeStage for the plate's size).
+static var phone_badge_base_y : float = 200.0
+var _bonus_badges : Dictionary = {} # kind -> badge
+var _bonus_on : Dictionary = {}     # kind -> shown
+
+func _bonus_badge_spot(kind : String) -> Vector2:
+	var y := phone_badge_base_y
+	for k in PHONE_BONUS_ORDER:
+		if _bonus_on.get(k, false) or k == kind:
+			y -= PHONE_BADGE_SIZE.y + (PHONE_BADGE_GAP if y < phone_badge_base_y else 0.0)
+		if k == kind:
+			break
+	return Vector2(-PHONE_BADGE_SIZE.x / 2.0, y)
+
+func _set_phone_bonus_badge(kind : String, on : bool) -> void:
+	_bonus_on[kind] = on
+	var b = _bonus_badges.get(kind)
+	if on:
+		var fresh := false
+		if b == null or not is_instance_valid(b):
+			b = load(PHONE_BONUS_BADGES[kind]).new()
+			$CardFocusFeatures.add_child(b)
+			b.size = PHONE_BADGE_SIZE
+			_bonus_badges[kind] = b
+			fresh = true
+		if fresh or not (b.visible and b.modulate.a > 0.9):
+			b.pop_in(_bonus_badge_spot(kind))
+	elif b != null and is_instance_valid(b) and b.visible:
+		b.fade_out()
+	_restack_bonus_badges(kind)
+
+# (the others move up or down to make room)
+func _restack_bonus_badges(except_kind : String) -> void:
+	for k in PHONE_BONUS_ORDER:
+		var o = _bonus_badges.get(k)
+		if k != except_kind and _bonus_on.get(k, false) and o != null and is_instance_valid(o) and o.visible:
+			o.position = _bonus_badge_spot(k)
 
 func set_crit(crit_visible):
-	bonus_crit.visible = crit_visible
+	if not phone_mode:
+		bonus_crit.visible = crit_visible
+		return
+	# Phone: the CRITICAL badge (ablaze) in the card's badge stack instead of the red CRIT.
+	bonus_crit.visible = false
+	_set_phone_bonus_badge("critical", crit_visible)
 
 func set_infuse(infuse_visible):
-	bonus_infuse.visible = infuse_visible
+	if not phone_mode:
+		bonus_infuse.visible = infuse_visible
+		return
+	bonus_infuse.visible = false
+	_set_phone_bonus_badge("infused", infuse_visible)
 
 func clear_bonuses():
 	set_ex(false)
@@ -392,6 +515,9 @@ func _physics_process(delta):
 				var lerp_pos = start_pos.lerp(target_pos, animation_time)
 				var lerp_rot = lerpf(start_rotation, target_rotation, animation_time)
 				var lerp_sca = original_scale
+				# (phone: drawn from the deck's icon, it grows from the icon's size on the way)
+				if phone_mode and has_meta("phone_draw_from_scale"):
+					lerp_sca = (get_meta("phone_draw_from_scale") as Vector2).lerp(original_scale, clampf(animation_time, 0.0, 1.0))
 				if animate_flip and not skip_flip_when_drawing:
 					lerp_sca.x = original_scale.x * abs(1 - 2*animation_time)
 				if animation_time >= 0.5 and not manual_flip_needed:
@@ -400,6 +526,8 @@ func _physics_process(delta):
 				animation_time += delta / animation_length
 				set_card_and_focus(lerp_pos, lerp_rot, lerp_sca)
 			else:
+				if has_meta("phone_draw_from_scale"):
+					remove_meta("phone_draw_from_scale")
 				set_card_and_focus(target_pos, target_rotation, original_scale)
 				_end_hand_flight()
 				change_state(CardState.CardState_InHand)
@@ -408,6 +536,9 @@ func _physics_process(delta):
 				var lerp_pos = start_pos.lerp(target_pos, animation_time)
 				var lerp_rot = lerpf(start_rotation, target_rotation, animation_time)
 				var lerp_sca =  original_scale.lerp(target_scale, animation_time)
+				if scale_arc > 0.0:
+					# (phone: swells mid-flight, then shrinks again as it reaches its area)
+					lerp_sca *= 1.0 + scale_arc * sin(PI * clampf(animation_time, 0.0, 1.0))
 				set_card_and_focus(lerp_pos, lerp_rot, lerp_sca)
 				animation_time += delta / animation_length
 			else:
@@ -418,6 +549,10 @@ func _physics_process(delta):
 # Phone: a card being unfocused is drawn over everything (the highest z there is) until it is
 # back in place.
 const PHONE_UNFOCUS_Z := RenderingServer.CANVAS_ITEM_Z_MAX
+# (the raised hand sits just under that, so a card being discarded from it - Change Cards - is
+# drawn over the hand on its way to the screen center)
+const PHONE_HAND_RAISE_Z := PHONE_UNFOCUS_Z - 2
+const PHONE_DISCARD_FOCUS_Z := PHONE_UNFOCUS_Z
 static var phone_anim_pace : float = 1.0
 var _unfocus_raised : bool = false
 
@@ -446,7 +581,7 @@ func _raise_hand_for_anim(on : bool) -> void:
 		if n == 0:
 			zone.set_meta("phone_raise_orig", [zone.z_as_relative, zone.z_index])
 			zone.z_as_relative = false
-			zone.z_index = PHONE_UNFOCUS_Z
+			zone.z_index = PHONE_HAND_RAISE_Z
 		zone.set_meta("phone_anim_raise", n + 1)
 		_hand_raise_zone = zone
 	else:
@@ -479,8 +614,13 @@ func _end_hand_flight() -> void:
 		z_as_relative = true
 		z_index = 0
 
+# Phone: a zone flight that grows toward its middle and shrinks again (the opponent's hand cards
+# going to their deck / discard pile): how much bigger it gets at the middle (0 = no swell).
+var scale_arc : float = 0.0
+
 # Phone: back to its normal drawing order once it has landed.
 func _end_zone_flight() -> void:
+	scale_arc = 0.0
 	if has_meta("phone_center_hold"):
 		return # (stopping at the screen center on its way to a zone: stays raised)
 	if not z_as_relative:
@@ -495,15 +635,26 @@ func position_card_in_hand(dst_pos, dst_rot):
 		change_state(CardState.CardState_DrawingToHand)
 
 		animate_flip = not manual_flip_needed and not is_front_showing()
+		if phone_mode:
+			# (face up right away: no flip on the way)
+			if not manual_flip_needed and not skip_flip_when_drawing:
+				flip_card_to_front(true)
+			animate_flip = false
 		original_scale = card_features.scale
+		if phone_mode and has_meta("phone_draw_from_scale"):
+			original_scale = resting_scale # (grows from the deck's size to the hand's on the way)
 		start_pos = card_features.position
 		target_pos = dst_pos
 		start_rotation = card_features.rotation_degrees
 		target_rotation = dst_rot
 		animation_time = 0
 		animation_length = DRAW_ANIMATION_LENGTH
+		if phone_mode:
+			# (_physics_process runs card animations at phone_anim_pace)
+			animation_length = PHONE_DRAW_SECONDS * phone_anim_pace
 
-		set_card_and_focus(start_pos, start_rotation, original_scale)
+		set_card_and_focus(start_pos, start_rotation,
+				get_meta("phone_draw_from_scale") if phone_mode and has_meta("phone_draw_from_scale") else original_scale)
 
 
 # Called every frame. 'delta' is the elapsed time since the previous frame.
@@ -594,7 +745,10 @@ func set_resting_position(pos, rot):
 	match state:
 		CardState.CardState_InDeck, CardState.CardState_InHand, CardState.CardState_DrawingToHand:
 			resting_scale = default_scale
-			set_card_and_focus(null, null, resting_scale)
+			if not (phone_mode and has_meta("phone_draw_from_scale")):
+				set_card_and_focus(null, null, resting_scale)
+			else:
+				original_scale = resting_scale # (still growing from the deck's size: to this)
 			position_card_in_hand(pos, rot)
 		CardState.CardState_Unfocusing:
 			target_pos = pos
@@ -796,7 +950,7 @@ func _on_focus_mouse_exited():
 		CardState.CardState_Focusing:
 			unfocus()
 
-const PhoneLongPressTime := 0.45
+const PhoneLongPressTime := 0.225 # (halved from 0.45)
 # Set by the phone layout when "Phone Controls" are on; called as handler(card)
 # when a card is held down for a long press.
 static var phone_long_press_handler : Callable = Callable()
