@@ -59,6 +59,8 @@ func initialize_remote_game(player_info,
 
 # Deletes the current game
 func end_game():
+	if current_game == null:
+		return
 	current_game.teardown()
 	current_game.free()
 	current_game = null

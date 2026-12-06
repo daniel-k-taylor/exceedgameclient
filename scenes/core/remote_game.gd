@@ -25,6 +25,12 @@ func _init(card_image_loader):
 	image_loader = card_image_loader
 
 func teardown():
+	if NetworkManager.is_connected("game_message_received", _on_remote_game_message):
+		NetworkManager.disconnect("game_message_received", _on_remote_game_message)
+	if NetworkManager.is_connected("other_player_quit", _on_remote_player_quit):
+		NetworkManager.disconnect("other_player_quit", _on_remote_player_quit)
+	if NetworkManager.is_connected("disconnected_from_server", _on_disconnected):
+		NetworkManager.disconnect("disconnected_from_server", _on_disconnected)
 	return local_game.teardown()
 
 func get_latest_events() -> Array:
@@ -96,9 +102,10 @@ func initialize_game(player_info,
 		player_info['name'], opponent_info['name'], starting_player, seed_value)
 	local_game.draw_starting_hands_and_begin()
 
-	NetworkManager.connect("game_message_received", _on_remote_game_message)
-	NetworkManager.connect("other_player_quit", _on_remote_player_quit)
-	NetworkManager.connect("disconnected_from_server", _on_disconnected)
+	if not _replay_mode:
+		NetworkManager.connect("game_message_received", _on_remote_game_message)
+		NetworkManager.connect("other_player_quit", _on_remote_player_quit)
+		NetworkManager.connect("disconnected_from_server", _on_disconnected)
 
 func _on_remote_game_message(game_message):
 	# A live message must never jump ahead of queued ones. On reconnect the queue
@@ -155,8 +162,13 @@ func _save_game_message(game_message):
 	_game_message_history.append(updated_game_message)
 
 func _on_disconnected():
-	if not _replay_mode:
-		local_game.do_quit(Enums.PlayerId.PlayerId_Player, Enums.GameOverReason.GameOverReason_Disconnect)
+	if _replay_mode:
+		return
+	# When auto-reconnect is active, the reconnect overlay owns recovery and
+	# main.gd tears down the match if reconnect fails or the player cancels.
+	if NetworkManager.is_reconnect_active():
+		return
+	local_game.do_quit(Enums.PlayerId.PlayerId_Player, Enums.GameOverReason.GameOverReason_Disconnect)
 
 func _on_remote_player_quit(_is_disconnect : bool):
 	var reason = Enums.GameOverReason.GameOverReason_Quit
