@@ -103,6 +103,7 @@ var _waiting_for_opponent_reconnect_elapsed := 0.0
 # Absolute server deadline (unix ms) for the opponent's held seat, 0 if unknown.
 var _waiting_for_opponent_reconnect_deadline_ms := 0.0
 var _last_connected_server_name := ""
+var _provisional_server_name := ""
 var _restore_request_sent := false
 var _restore_request_sent_time := -1.0
 var _awaiting_name_sync := false
@@ -158,6 +159,7 @@ func is_server_connected() -> bool:
 
 func connect_to_server():
 	if _socket != null: return
+	_is_expected_disconnect = false
 	_reset_restore_handshake_state()
 	_socket = WebSocketPeer.new()
 	_socket.inbound_buffer_size = WEBSOCKET_BUFFER_SIZE_BYTES
@@ -324,6 +326,7 @@ func mark_match_abandoned_offline():
 		"player_name": _get_preferred_player_name(),
 		"lobby_state": "Lobby",
 	})
+	_persist_abandon_flag()
 
 func quit_waiting_for_opponent():
 	end_waiting_for_opponent_reconnect()
@@ -373,10 +376,14 @@ func _begin_unexpected_disconnect(reason := ""):
 	reconnect_state["user_cancelled"] = false
 	reconnect_state["disconnect_reason"] = reason
 	reconnect_state["was_in_game"] = reconnect_state["pre_disconnect_state"] == RestoreContextType.RestoreContextType_Game
-	_previous_server_player_id = _current_server_player_id
-	_previous_server_session_id = _current_server_session_id
-	_previous_server_session_token = _current_server_session_token
+	# Preserve the real held-match token if a restore attempt was interrupted
+	# before completing; do not overwrite it with the throwaway socket's token.
+	if not ((_restore_request_sent or _cold_restore_pending) and _previous_server_session_token != ""):
+		_previous_server_player_id = _current_server_player_id
+		_previous_server_session_id = _current_server_session_id
+		_previous_server_session_token = _current_server_session_token
 	_restore_request_sent = false
+	_restore_request_sent_time = -1.0
 	_awaiting_name_sync = false
 	_waiting_for_restore_name_sync = false
 	_emit_reconnect_state_changed()
@@ -538,12 +545,15 @@ func _restore_snapshot_has_live_opponent(data : Dictionary) -> bool:
 func _handle_restore_failed(reason):
 	print("Session restore failed: ", reason)
 	var preferred_name = _get_preferred_player_name().strip_edges()
+	var is_version_mismatch = str(reason) == "version_mismatch"
 	_abandon_match_on_next_restore = false
-	# A stale/expired stored session cannot be reclaimed; drop it and continue
-	# as a fresh session.
-	_previous_server_player_id = null
-	_previous_server_session_id = ""
-	_previous_server_session_token = ""
+	# On version_mismatch the server intentionally keeps the held seat alive so
+	# switching back to the compatible client can reclaim it; preserve the
+	# stored credential instead of overwriting it with the throwaway socket.
+	if not is_version_mismatch:
+		_previous_server_player_id = null
+		_previous_server_session_id = ""
+		_previous_server_session_token = ""
 	clear_restore_context()
 	# A failed restore does not mean we lost the connection - the lobby snapshot
 	# the server already sent is still valid. Wiping it here left the lobby with
@@ -551,15 +561,19 @@ func _handle_restore_failed(reason):
 	# is actually gone and otherwise persist the fresh socket identity and ask
 	# for a fresh snapshot.
 	if _is_socket_open():
-		if _current_server_session_token != "":
-			_persist_identity()
-		else:
-			_clear_persisted_identity()
+		if _provisional_server_name != "":
+			_last_connected_server_name = _provisional_server_name
+		if not is_version_mismatch:
+			if _current_server_session_token != "":
+				_persist_identity()
+			else:
+				_clear_persisted_identity()
 		if preferred_name != "" and preferred_name != _last_connected_server_name:
 			set_player_name(preferred_name)
 		request_players_update()
 	else:
-		_clear_persisted_identity()
+		if not is_version_mismatch:
+			_clear_persisted_identity()
 		_clear_lobby_cache()
 	_reset_restore_handshake_state()
 	session_restore_failed.emit(reason)
@@ -812,7 +826,20 @@ func _persist_identity():
 		"session_id": _current_server_session_id,
 		"session_token": _current_server_session_token,
 		"player_name": _last_connected_server_name,
+		"abandon_match": _abandon_match_on_next_restore,
 	})
+
+func _persist_abandon_flag():
+	if _session_slot != -1 and not _owns_session_slot():
+		return
+	var store_key = _get_session_store_key()
+	if store_key == "":
+		return
+	var values = _store_read(store_key, "session")
+	if values.is_empty():
+		return
+	values["abandon_match"] = _abandon_match_on_next_restore
+	_store_write(store_key, "session", values)
 
 func _clear_persisted_identity():
 	if _session_slot != -1 and not _owns_session_slot():
@@ -836,6 +863,7 @@ func _load_persisted_identity():
 	_previous_server_player_id = values.get("player_id", null)
 	_previous_server_session_id = str(values.get("session_id", ""))
 	_previous_server_session_token = token
+	_abandon_match_on_next_restore = bool(values.get("abandon_match", false))
 	var stored_name = str(values.get("player_name", ""))
 	if stored_name != "":
 		_last_connected_server_name = stored_name
@@ -846,8 +874,8 @@ func _load_persisted_identity():
 
 func _process(_delta):
 	_update_session_slot_heartbeat(_delta)
-	_update_reconnect_timers(_delta)
 	_handle_sockets()
+	_update_reconnect_timers(_delta)
 	_update_server_keepalive_timeout()
 
 func _begin_server_keepalive_tracking():
@@ -879,13 +907,17 @@ func _handle_server_keepalive_timeout(elapsed : float):
 		_socket = null
 	network_state = NetworkState.NetworkState_NotConnected
 	_reset_server_keepalive_tracking()
-	_reset_restore_handshake_state()
 	_clear_lobby_cache()
-	disconnected_from_server.emit()
 	if reconnect_state["is_auto_reconnecting"] or reconnect_state["is_manual_reconnect"]:
+		_reset_restore_handshake_state()
 		_mark_reconnect_attempt_failed(reason)
 	else:
+		# Classify the unexpected disconnect BEFORE emitting
+		# disconnected_from_server so RemoteGame._on_disconnected() sees
+		# is_reconnect_active() == true and preserves the live match.
 		_begin_unexpected_disconnect(reason)
+		_reset_restore_handshake_state()
+	disconnected_from_server.emit()
 
 func _update_reconnect_timers(delta):
 	if _restore_request_sent and _restore_request_sent_time >= 0.0:
@@ -960,16 +992,17 @@ func _handle_socket_closed(code : int, reason : String, is_expected_disconnect :
 	_socket = null
 	network_state = NetworkState.NetworkState_NotConnected
 	_reset_server_keepalive_tracking()
-	_reset_restore_handshake_state()
 	_ignoring_late_game_start = false
 	_clear_lobby_cache()
-	disconnected_from_server.emit()
 	print("WebSocket closed with code: %d, reason %s. Clean: %s" % [code, reason, code != -1])
 	_is_expected_disconnect = false
 	if code == SESSION_REPLACED_CLOSE_CODE:
+		_reset_restore_handshake_state()
 		if not _session_replaced:
 			_handle_session_replaced({"reason": reason if reason else "opened_elsewhere"})
+		disconnected_from_server.emit()
 		return
+	var expected_close_message = ""
 	if code != -1:
 		var close_message = "Disconnected from server"
 		if reason:
@@ -977,12 +1010,18 @@ func _handle_socket_closed(code : int, reason : String, is_expected_disconnect :
 		else:
 			close_message += " (code %d)" % code
 		if is_expected_disconnect:
-			request_failed.emit(close_message)
+			expected_close_message = close_message
 		else:
+			# Update reconnect state BEFORE emitting disconnected_from_server so
+			# listeners (such as RemoteGame) know auto-reconnect is active.
 			_begin_unexpected_disconnect(close_message)
 	else:
 		if not is_expected_disconnect:
 			_begin_unexpected_disconnect(reason)
+	_reset_restore_handshake_state()
+	disconnected_from_server.emit()
+	if expected_close_message != "":
+		request_failed.emit(expected_close_message)
 
 func _is_socket_open():
 	return _socket and _socket.get_ready_state() == WebSocketPeer.STATE_OPEN
@@ -998,13 +1037,13 @@ func _send_socket_text(json : String, action : String) -> bool:
 	return true
 
 func _handle_socket_send_failed(reason : String):
-	_reset_restore_handshake_state()
 	if reconnect_state["is_auto_reconnecting"] or reconnect_state["is_manual_reconnect"]:
 		if _socket:
 			_socket.close()
 			_socket = null
 		network_state = NetworkState.NetworkState_NotConnected
 		_reset_server_keepalive_tracking()
+		_reset_restore_handshake_state()
 		_mark_reconnect_attempt_failed(reason)
 		return
 	if _socket:
@@ -1013,8 +1052,9 @@ func _handle_socket_send_failed(reason : String):
 	network_state = NetworkState.NetworkState_NotConnected
 	_reset_server_keepalive_tracking()
 	_clear_lobby_cache()
-	disconnected_from_server.emit()
 	_begin_unexpected_disconnect(reason)
+	_reset_restore_handshake_state()
+	disconnected_from_server.emit()
 
 func _emit_not_connected_error(action : String):
 	request_failed.emit("Cannot %s: not connected to server." % action)
@@ -1071,6 +1111,7 @@ func _handle_server_hello(hello_message):
 	var player_name = hello_message["player_name"]
 	_has_ever_connected = true
 	var restore_pending = _is_restore_pending()
+	_provisional_server_name = player_name
 	# Do not overwrite our persisted identity or preferred player name with the
 	# throwaway socket's credentials while a session restore is pending.
 	_apply_server_identity(hello_message, not restore_pending)
@@ -1252,7 +1293,8 @@ func _handle_session_replaced(message):
 	print("Session was taken over by another connection: ", reason)
 	_session_replaced = true
 	_abandon_match_on_next_restore = false
-	_is_expected_disconnect = true
+	if _socket != null:
+		_is_expected_disconnect = true
 	end_waiting_for_opponent_reconnect()
 	_clear_persisted_identity()
 	_previous_server_player_id = null

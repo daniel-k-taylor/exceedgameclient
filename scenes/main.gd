@@ -22,6 +22,7 @@ func _ready():
 	ImageCache.load_image_cache()
 	NetworkManager.connect("reconnect_state_changed", _on_reconnect_state_changed)
 	NetworkManager.connect("waiting_for_opponent_reconnect_changed", _on_waiting_for_opponent_reconnect_changed)
+	NetworkManager.connect("session_restore_succeeded", _on_session_restore_succeeded)
 	NetworkManager.connect("session_restore_failed", _on_session_restore_failed)
 	NetworkManager.connect("session_replaced", _on_session_replaced)
 	$MainMenu.settings_loaded()
@@ -170,6 +171,15 @@ func _on_waiting_for_opponent_reconnect_changed(is_waiting : bool, seconds : int
 			seconds, state.get("waiting_for_opponent_reconnect_remaining_seconds", -1))
 	else:
 		_on_reconnect_state_changed(NetworkManager.get_reconnect_state())
+
+func _on_session_restore_succeeded(data):
+	if not MainMenu.should_rejoin_restored_match(data):
+		# The server restored us into the lobby or a waiting room (for example
+		# because the opponent quit while we were disconnected, or we were
+		# observing). Tear down any stale networked game scene so the player is
+		# not stranded on an old board.
+		_abandon_match_if_networked()
+	_on_reconnect_state_changed(NetworkManager.get_reconnect_state())
 
 func _on_session_restore_failed(reason : String):
 	print("Session restore failed, returning to menu: ", reason)

@@ -125,6 +125,8 @@ var remaining_delay = 0
 # so replay fast-forward stays "Healthy". Left defaulted so game.gd compiles today.
 var restore_fast_forward_pending := false
 var restore_fast_forwarding := false
+var _pending_restore_forced_action = null
+var _pending_restore_match_result := false
 var events_to_process = []
 
 # Web-runtime health governor state (all inert off web).
@@ -618,6 +620,7 @@ func begin_remote_game(game_start_message):
 	minimum_time_per_choice = game_start_message['minimum_time_per_choice']
 	if game_start_message.has('preserved_player_clock_remaining'):
 		player_clock_remaining = float(game_start_message['preserved_player_clock_remaining'])
+		new_clock_user_assigned = false
 	else:
 		player_clock_remaining = starting_timer
 	if game_start_message.has('preserved_opponent_clock_remaining'):
@@ -628,6 +631,8 @@ func begin_remote_game(game_start_message):
 	var starting_message_queue = []
 	restore_fast_forward_pending = false
 	restore_fast_forwarding = false
+	_pending_restore_forced_action = null
+	_pending_restore_match_result = false
 	if observer_mode:
 		starting_message_queue = game_start_message['observer_log']
 	elif game_start_message.has('restore_log'):
@@ -1251,9 +1256,24 @@ func _advance_restore_fast_forward():
 		restore_fast_forward_pending = false
 		restore_fast_forwarding = true
 	var processed_something = game_wrapper.observer_process_next_message_from_queue()
+	if processed_something:
+		# A newer log entry was applied, so any earlier forced local action was
+		# already captured in the log and must not be re-submitted.
+		_pending_restore_forced_action = null
 	if not processed_something and not game_wrapper.has_pending_queued_messages():
 		restore_fast_forwarding = false
 		NetworkManager.set_suppress_outbound_game_messages(false)
+		if _pending_restore_match_result:
+			_pending_restore_match_result = false
+			if ui_state == UIState.UIState_GameOver and not observer_mode:
+				game_wrapper.submit_match_result(player_clock_remaining, opponent_clock_remaining)
+		if _pending_restore_forced_action != null and ui_state != UIState.UIState_GameOver:
+			var pending_action = _pending_restore_forced_action
+			_pending_restore_forced_action = null
+			if pending_action["type"] == "strike":
+				_on_effect_do_strike(pending_action["event"])
+			elif pending_action["type"] == "boost":
+				_on_effect_do_boost(pending_action["event"])
 		_sync_ui_state_after_restore()
 
 # --- Web-runtime detection --------------------------------------------------
@@ -3374,7 +3394,10 @@ func _on_game_over(event):
 	else:
 		game_over_label.text = "WIN!"
 		if not observer_mode:
-			game_wrapper.submit_match_result(player_clock_remaining, opponent_clock_remaining)
+			if restore_fast_forwarding or restore_fast_forward_pending:
+				_pending_restore_match_result = true
+			else:
+				game_wrapper.submit_match_result(player_clock_remaining, opponent_clock_remaining)
 
 func _on_prepare(event):
 	var player = event['event_player']
@@ -4389,6 +4412,8 @@ func _on_effect_choice(event):
 
 func _on_effect_do_strike(event):
 	if restore_fast_forwarding or restore_fast_forward_pending:
+		if event['event_player'] == Enums.PlayerId.PlayerId_Player and not observer_mode:
+			_pending_restore_forced_action = {"type": "strike", "event": event}
 		return
 	var player = event['event_player']
 	var strike_info = event['extra_info']
@@ -4402,6 +4427,8 @@ func _on_effect_do_strike(event):
 
 func _on_effect_do_boost(event):
 	if restore_fast_forwarding or restore_fast_forward_pending:
+		if event['event_player'] == Enums.PlayerId.PlayerId_Player and not observer_mode:
+			_pending_restore_forced_action = {"type": "boost", "event": event}
 		return
 	var player = event['event_player']
 	var card_id = event['number']

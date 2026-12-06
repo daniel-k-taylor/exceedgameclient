@@ -267,7 +267,45 @@ func test_close_code_4001_marks_session_replaced_without_auto_reconnect():
 	assert_true(nm._session_replaced)
 	assert_false(nm.is_reconnect_active(),
 		"Close code 4001 must be treated as terminal session_replaced, not an unexpected disconnect.")
+	assert_false(nm._is_expected_disconnect,
+		"Close-only 4001 must not leave _is_expected_disconnect stuck true for the next connection.")
 	assert_eq(nm._previous_server_session_token, "")
+
+func test_first_unexpected_socket_close_activates_reconnect_before_emitting_disconnected():
+	var nm = _make_network_manager()
+	nm._has_ever_connected = true
+	nm._current_server_session_token = "live_tok"
+	var saw_reconnect_active_during_signal := []
+	nm.disconnected_from_server.connect(func():
+		saw_reconnect_active_during_signal.append(nm.is_reconnect_active())
+	)
+	nm._handle_socket_closed(1006, "dropped", false)
+	assert_eq(saw_reconnect_active_during_signal, [true],
+		"disconnected_from_server listeners (like RemoteGame) must see is_reconnect_active() == true on the first unexpected disconnect.")
+
+func test_interrupted_cold_restore_preserves_previous_session_token():
+	var nm = _make_network_manager()
+	nm._has_ever_connected = true
+	nm._previous_server_player_id = "old_pid"
+	nm._previous_server_session_id = "old_sid"
+	nm._previous_server_session_token = "old_tok"
+	nm._current_server_player_id = "temp_pid"
+	nm._current_server_session_id = "temp_sid"
+	nm._current_server_session_token = "temp_tok"
+	nm._restore_request_sent = true
+	nm._handle_socket_closed(1006, "dropped during restore", false)
+	assert_eq(nm._previous_server_session_token, "old_tok",
+		"An interrupted restore must not overwrite _previous_server_session_token with the throwaway socket's token.")
+
+func test_version_mismatch_restore_failure_preserves_previous_session_token():
+	var nm = _make_network_manager()
+	nm._has_ever_connected = true
+	nm._previous_server_session_token = "old_tok"
+	nm._previous_server_session_id = "old_sid"
+	nm._current_server_session_token = "temp_tok"
+	nm._handle_restore_failed("version_mismatch")
+	assert_eq(nm._previous_server_session_token, "old_tok",
+		"version_mismatch must preserve the stored seat credential so a compatible client can reclaim it.")
 
 func test_abandon_match_offline_sets_flag_and_clears_on_restore():
 	var nm = _make_network_manager()
@@ -301,14 +339,18 @@ func test_remote_game_teardown_disconnects_signals_and_ignores_disconnect_while_
 	var prev_reconnecting = NetworkManager.reconnect_state["is_auto_reconnecting"]
 	NetworkManager.reconnect_state["is_auto_reconnecting"] = true
 	remote._on_disconnected()
-	assert_false(remote.local_game.game_over,
-		"Disconnect during auto-reconnect must not immediately end the local game.")
+	var game_over_events = remote.get_latest_events().filter(func(e):
+		return e.get("event_type", -1) == Enums.EventType.EventType_GameOver
+	)
+	assert_eq(game_over_events.size(), 0,
+		"Disconnect during auto-reconnect must not emit a disconnect GameOver event.")
 	NetworkManager.reconnect_state["is_auto_reconnecting"] = prev_reconnecting
 
 	remote.teardown()
 	assert_false(NetworkManager.is_connected("game_message_received", remote._on_remote_game_message),
 		"RemoteGame.teardown() must disconnect NetworkManager listeners so replaced games do not leak.")
-	remote.local_game.free()
+	assert_null(remote.local_game,
+		"RemoteGame.teardown() must free local_game to avoid leaking LocalGame nodes on rebuild.")
 	remote.free()
 
 func test_live_observe_populates_your_player_id():

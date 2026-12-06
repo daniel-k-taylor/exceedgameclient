@@ -31,7 +31,12 @@ func teardown():
 		NetworkManager.disconnect("other_player_quit", _on_remote_player_quit)
 	if NetworkManager.is_connected("disconnected_from_server", _on_disconnected):
 		NetworkManager.disconnect("disconnected_from_server", _on_disconnected)
-	return local_game.teardown()
+	var result = null
+	if is_instance_valid(local_game):
+		result = local_game.teardown()
+		local_game.free()
+		local_game = null
+	return result
 
 func get_latest_events() -> Array:
 	return local_game.get_latest_events()

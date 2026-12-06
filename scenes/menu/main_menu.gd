@@ -371,7 +371,11 @@ func _on_session_restore_succeeded(data):
 	_on_remote_game_started(start_data)
 
 func _on_session_restore_failed(_reason):
-	# The stored session could not be reclaimed; make sure the lobby is usable.
+	# The stored session could not be reclaimed; restore the preferred player
+	# name in the input box (in case the provisional server_hello overwrote it)
+	# and make sure the lobby is usable.
+	if GlobalSettings.DefaultPlayerName != "":
+		player_name_box.text = GlobalSettings.DefaultPlayerName
 	update_buttons(false)
 	just_clicked_matchmake = false
 
