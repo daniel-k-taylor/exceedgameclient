@@ -125,6 +125,8 @@ var remaining_delay = 0
 # so replay fast-forward stays "Healthy". Left defaulted so game.gd compiles today.
 var restore_fast_forward_pending := false
 var restore_fast_forwarding := false
+var _pending_restore_forced_action = null
+var _pending_restore_match_result := false
 var events_to_process = []
 
 # Web-runtime health governor state (all inert off web).
@@ -616,12 +618,21 @@ func begin_remote_game(game_start_message):
 	starting_timer = game_start_message['starting_timer'] + 4
 	enforce_timer = game_start_message['enforce_timer']
 	minimum_time_per_choice = game_start_message['minimum_time_per_choice']
-	player_clock_remaining = starting_timer
-	opponent_clock_remaining = starting_timer
+	if game_start_message.has('preserved_player_clock_remaining'):
+		player_clock_remaining = float(game_start_message['preserved_player_clock_remaining'])
+		new_clock_user_assigned = false
+	else:
+		player_clock_remaining = starting_timer
+	if game_start_message.has('preserved_opponent_clock_remaining'):
+		opponent_clock_remaining = float(game_start_message['preserved_opponent_clock_remaining'])
+	else:
+		opponent_clock_remaining = starting_timer
 
 	var starting_message_queue = []
 	restore_fast_forward_pending = false
 	restore_fast_forwarding = false
+	_pending_restore_forced_action = null
+	_pending_restore_match_result = false
 	if observer_mode:
 		starting_message_queue = game_start_message['observer_log']
 	elif game_start_message.has('restore_log'):
@@ -629,6 +640,7 @@ func begin_remote_game(game_start_message):
 		# zero animation delay, then resume live play.
 		starting_message_queue = game_start_message['restore_log']
 		restore_fast_forward_pending = true
+		NetworkManager.set_suppress_outbound_game_messages(true)
 
 	var p1deck
 	if game_start_message.get('player1_custom_deck'):
@@ -1173,6 +1185,10 @@ func _process(delta):
 	_process_clock(delta)
 
 func _process_clock(delta):
+	if restore_fast_forwarding or restore_fast_forward_pending:
+		return
+	if match_requires_server() and (NetworkManager.is_reconnect_active() or NetworkManager.is_waiting_for_opponent_reconnect()):
+		return
 	if clock_delay_remaining > 0:
 		clock_delay_remaining -= delta
 		if clock_delay_remaining <= 0:
@@ -1240,8 +1256,25 @@ func _advance_restore_fast_forward():
 		restore_fast_forward_pending = false
 		restore_fast_forwarding = true
 	var processed_something = game_wrapper.observer_process_next_message_from_queue()
+	if processed_something:
+		# A newer log entry was applied, so any earlier forced local action was
+		# already captured in the log and must not be re-submitted.
+		_pending_restore_forced_action = null
 	if not processed_something and not game_wrapper.has_pending_queued_messages():
 		restore_fast_forwarding = false
+		NetworkManager.set_suppress_outbound_game_messages(false)
+		if _pending_restore_match_result:
+			_pending_restore_match_result = false
+			if ui_state == UIState.UIState_GameOver and not observer_mode:
+				game_wrapper.submit_match_result(player_clock_remaining, opponent_clock_remaining)
+		if _pending_restore_forced_action != null and ui_state != UIState.UIState_GameOver:
+			var pending_action = _pending_restore_forced_action
+			_pending_restore_forced_action = null
+			if pending_action["type"] == "strike":
+				_on_effect_do_strike(pending_action["event"])
+			elif pending_action["type"] == "boost":
+				_on_effect_do_boost(pending_action["event"])
+		_sync_ui_state_after_restore()
 
 # --- Web-runtime detection --------------------------------------------------
 
@@ -3361,7 +3394,10 @@ func _on_game_over(event):
 	else:
 		game_over_label.text = "WIN!"
 		if not observer_mode:
-			game_wrapper.submit_match_result(player_clock_remaining, opponent_clock_remaining)
+			if restore_fast_forwarding or restore_fast_forward_pending:
+				_pending_restore_match_result = true
+			else:
+				game_wrapper.submit_match_result(player_clock_remaining, opponent_clock_remaining)
 
 func _on_prepare(event):
 	var player = event['event_player']
@@ -4375,6 +4411,10 @@ func _on_effect_choice(event):
 		ai_effect_choice(event)
 
 func _on_effect_do_strike(event):
+	if restore_fast_forwarding or restore_fast_forward_pending:
+		if event['event_player'] == Enums.PlayerId.PlayerId_Player and not observer_mode:
+			_pending_restore_forced_action = {"type": "strike", "event": event}
+		return
 	var player = event['event_player']
 	var strike_info = event['extra_info']
 	var card_id = strike_info['card_id']
@@ -4386,6 +4426,10 @@ func _on_effect_do_strike(event):
 		ai_strike_effect_do_strike(card_id, wild_swing, ex_card_id)
 
 func _on_effect_do_boost(event):
+	if restore_fast_forwarding or restore_fast_forward_pending:
+		if event['event_player'] == Enums.PlayerId.PlayerId_Player and not observer_mode:
+			_pending_restore_forced_action = {"type": "boost", "event": event}
+		return
 	var player = event['event_player']
 	var card_id = event['number']
 	if player == Enums.PlayerId.PlayerId_Player and not observer_mode:
@@ -7757,6 +7801,15 @@ func match_requires_server() -> bool:
 		return false
 	return not game_wrapper.is_ai_game()
 
+# Called by main.gd before queue_free() during a restore rebuild so the
+# replaced RemoteGame disconnects its NetworkManager listeners immediately.
+func teardown_for_replace():
+	exiting = true
+	NetworkManager.set_suppress_outbound_game_messages(false)
+	if game_wrapper:
+		game_wrapper.end_game()
+	_release_match_resources()
+
 # Called by main.gd (guarded by has_method) when a reconnect fails terminally
 # or the surviving player cancels the waiting-for-opponent overlay. Tears the
 # match down and returns to the main menu.
@@ -7764,6 +7817,7 @@ func abandon_match_after_disconnect():
 	if exiting:
 		return
 	exiting = true
+	NetworkManager.set_suppress_outbound_game_messages(false)
 	NetworkManager.set_active_remote_match_finished(true)
 	game_wrapper.end_game()
 	returning_from_game.emit()
@@ -7783,6 +7837,9 @@ func _release_match_resources():
 	if resources_released:
 		return
 	resources_released = true
+	NetworkManager.set_suppress_outbound_game_messages(false)
+	if game_wrapper and game_wrapper.current_game != null:
+		game_wrapper.end_game()
 	BackgroundManager.clear_match_texture_cache()
 	if image_loader:
 		image_loader.teardown()

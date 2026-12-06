@@ -1,6 +1,7 @@
 extends Node2D
 var game : Node2D
 var splash : Node2D
+var splash_timer : Timer
 
 const VersusSplashScene = preload("res://scenes/menu/versus_splash.tscn")
 const GameScene = preload("res://scenes/game/game.tscn")
@@ -21,6 +22,7 @@ func _ready():
 	ImageCache.load_image_cache()
 	NetworkManager.connect("reconnect_state_changed", _on_reconnect_state_changed)
 	NetworkManager.connect("waiting_for_opponent_reconnect_changed", _on_waiting_for_opponent_reconnect_changed)
+	NetworkManager.connect("session_restore_succeeded", _on_session_restore_succeeded)
 	NetworkManager.connect("session_restore_failed", _on_session_restore_failed)
 	NetworkManager.connect("session_replaced", _on_session_replaced)
 	$MainMenu.settings_loaded()
@@ -30,7 +32,21 @@ func _ready():
 	var http_request = HTTPRequest.new()
 	add_child(http_request)
 
+func _clear_versus_splash():
+	versus_splash_timer_ready = false
+	versus_splash_load_ready = false
+	if is_instance_valid(splash_timer):
+		splash_timer.stop()
+		splash_timer.queue_free()
+	splash_timer = null
+	if is_instance_valid(splash):
+		if splash.get_parent() == self:
+			remove_child(splash)
+		splash.queue_free()
+	splash = null
+
 func _on_return_from_game():
+	_clear_versus_splash()
 	game = null
 	$MainMenu.visible = true
 	$MainMenu.returned_from_game()
@@ -40,17 +56,16 @@ func _on_splash_timeout():
 	print("Timeout finished!")
 	versus_splash_timer_ready = true
 	if versus_splash_load_ready:
-		remove_child(splash)
-		splash = null
+		_clear_versus_splash()
 
 func _on_loading_complete():
 	print("Images loaded!")
 	versus_splash_load_ready = true
 	if versus_splash_timer_ready:
-		remove_child(splash)
-		splash = null
+		_clear_versus_splash()
 
 func create_versus_splash(vs_info):
+	_clear_versus_splash()
 	splash = VersusSplashScene.instantiate()
 	add_child(splash)
 	splash.set_info(vs_info)
@@ -58,12 +73,12 @@ func create_versus_splash(vs_info):
 	versus_splash_timer_ready = false
 	versus_splash_load_ready = false
 
-	var timer := Timer.new()
-	timer.wait_time = VersusSplashTimeout
-	timer.one_shot = true
-	timer.connect("timeout", _on_splash_timeout)
-	add_child(timer)
-	timer.start()
+	splash_timer = Timer.new()
+	splash_timer.wait_time = VersusSplashTimeout
+	splash_timer.one_shot = true
+	splash_timer.connect("timeout", _on_splash_timeout)
+	add_child(splash_timer)
+	splash_timer.start()
 
 	game.load_characters_complete.connect(_on_loading_complete)
 
@@ -91,10 +106,15 @@ func _on_main_menu_start_remote_game(vs_info, data):
 	if game and NetworkManager.get_reconnect_state()["was_in_game"] and not is_restore_rebuild:
 		return
 	# A restore rebuild replaces the existing game scene entirely.
-	if game and is_restore_rebuild:
-		if splash:
-			remove_child(splash)
-			splash = null
+	if is_instance_valid(game) and is_restore_rebuild:
+		_clear_versus_splash()
+		# Preserve remaining local/opponent clocks across an in-session rebuild
+		# of the same match so reconnecting does not reset the timers.
+		if game.starting_message and game.starting_message.get("seed_value", null) == data.get("seed_value", null):
+			data["preserved_player_clock_remaining"] = game.player_clock_remaining
+			data["preserved_opponent_clock_remaining"] = game.opponent_clock_remaining
+		if game.has_method("teardown_for_replace"):
+			game.teardown_for_replace()
 		game.queue_free()
 		game = null
 	$MainMenu.visible = false
@@ -122,6 +142,7 @@ func _match_requires_server() -> bool:
 func _abandon_match_if_networked():
 	if not _match_requires_server():
 		return
+	_clear_versus_splash()
 	if game.has_method("abandon_match_after_disconnect"):
 		game.abandon_match_after_disconnect()
 
@@ -150,6 +171,15 @@ func _on_waiting_for_opponent_reconnect_changed(is_waiting : bool, seconds : int
 			seconds, state.get("waiting_for_opponent_reconnect_remaining_seconds", -1))
 	else:
 		_on_reconnect_state_changed(NetworkManager.get_reconnect_state())
+
+func _on_session_restore_succeeded(data):
+	if not MainMenu.should_rejoin_restored_match(data):
+		# The server restored us into the lobby or a waiting room (for example
+		# because the opponent quit while we were disconnected, or we were
+		# observing). Tear down any stale networked game scene so the player is
+		# not stranded on an old board.
+		_abandon_match_if_networked()
+	_on_reconnect_state_changed(NetworkManager.get_reconnect_state())
 
 func _on_session_restore_failed(reason : String):
 	print("Session restore failed, returning to menu: ", reason)
@@ -214,7 +244,10 @@ func _on_reconnect_cancel_button_pressed():
 		NetworkManager.quit_waiting_for_opponent()
 		_abandon_match_if_networked()
 		return
+	var abandoning_networked_match = _match_requires_server()
 	NetworkManager.cancel_reconnect()
+	if abandoning_networked_match:
+		NetworkManager.mark_match_abandoned_offline()
 	# Giving up on reconnecting means a networked match cannot be resumed, so
 	# leave it rather than dropping the player back into a game that can no
 	# longer receive any updates. Offline matches (AI, replays) are unaffected.

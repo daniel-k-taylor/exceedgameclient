@@ -73,6 +73,7 @@ var player_selected_skin_index : int = 0
 # Start as true to not play sounds right when you get to the main menu.
 @onready var was_match_available : bool = true
 @onready var just_clicked_matchmake : bool = false
+var is_joining_match : bool = false
 
 # Called when the node enters the scene tree for the first time.
 func _ready():
@@ -87,6 +88,7 @@ func _ready():
 	NetworkManager.connect("players_update", _on_players_update)
 	NetworkManager.connect("room_join_failed", _on_join_failed)
 	NetworkManager.connect("name_update", _on_name_update)
+	NetworkManager.connect("reconnect_state_changed", _on_reconnect_state_changed)
 	NetworkManager.connect("session_restore_succeeded", _on_session_restore_succeeded)
 	NetworkManager.connect("session_restore_failed", _on_session_restore_failed)
 	NetworkManager.connect("request_failed", _on_network_request_failed)
@@ -174,11 +176,20 @@ func _on_connected(player_name):
 	player_name_box.text = player_name
 	$ReconnectToServerButton.visible = false
 	$ServerStatusLabel.text = "Connected to server."
-	if GlobalSettings.DefaultPlayerName:
-		player_name_box.text = GlobalSettings.DefaultPlayerName
-		NetworkManager.set_player_name(player_name_box.text)
-	else:
-		NetworkManager.set_player_name("")
+	if not NetworkManager.is_restore_pending():
+		if GlobalSettings.DefaultPlayerName:
+			player_name_box.text = GlobalSettings.DefaultPlayerName
+			NetworkManager.set_player_name(player_name_box.text)
+		else:
+			NetworkManager.set_player_name("")
+
+func _on_reconnect_state_changed(state : Dictionary):
+	if NetworkManager.network_state == NetworkManager.NetworkState.NetworkState_NotConnected \
+			and not state.get("is_auto_reconnecting", false) \
+			and not state.get("is_manual_reconnect", false):
+		$ReconnectToServerButton.visible = true
+		$ReconnectToServerButton.disabled = false
+		$ServerStatusLabel.text = "Disconnected from server."
 
 func _on_disconnected():
 	update_buttons(false)
@@ -228,7 +239,12 @@ func _on_observe_game_started(data, is_replay = false):
 		else:
 			assert(false, "Unexpected data")
 			return
-	var start_data = message_log[0]
+	var start_data = message_log[0].duplicate(true)
+
+	# Live observe_start payloads do not include your_player_id; view from
+	# player 1's perspective.
+	if not start_data.has('your_player_id'):
+		start_data['your_player_id'] = start_data['player1_id']
 
 	# The observer will view from player 1's perspective.
 	var player_deck = start_data['player1_deck_id']
@@ -322,8 +338,29 @@ static func should_rejoin_restored_match(data : Dictionary) -> bool:
 		return false
 	return message_log[0].get("type", "") == "game_start"
 
+# When a restore puts the player back into a matchmaking queue or an unstarted
+# custom room (not yet in_game), the menu must stay in its waiting state so the
+# player sees Cancel instead of enabled Join/Play buttons.
+static func should_show_waiting_for_restored_session(data : Dictionary) -> bool:
+	if data.get("in_game", false) or data.get("observing", false):
+		return false
+	var queue_id = data.get("queue_id", null)
+	if queue_id != null and str(queue_id) != "":
+		return true
+	var room_id = data.get("room_id", null)
+	if room_id != null and str(room_id) != "":
+		return true
+	return false
+
 func _on_session_restore_succeeded(data):
 	if not should_rejoin_restored_match(data):
+		if should_show_waiting_for_restored_session(data):
+			var queue_id = data.get("queue_id", null)
+			just_clicked_matchmake = queue_id != null and str(queue_id) != ""
+			update_buttons(true)
+		else:
+			update_buttons(false)
+			just_clicked_matchmake = false
 		return
 	var message_log = data.get("messages", [])
 	var start_data = message_log[0].duplicate(true)
@@ -334,7 +371,11 @@ func _on_session_restore_succeeded(data):
 	_on_remote_game_started(start_data)
 
 func _on_session_restore_failed(_reason):
-	# The stored session could not be reclaimed; make sure the lobby is usable.
+	# The stored session could not be reclaimed; restore the preferred player
+	# name in the input box (in case the provisional server_hello overwrote it)
+	# and make sure the lobby is usable.
+	if GlobalSettings.DefaultPlayerName != "":
+		player_name_box.text = GlobalSettings.DefaultPlayerName
 	update_buttons(false)
 	just_clicked_matchmake = false
 
@@ -354,7 +395,9 @@ func _on_players_update(players, matches, queues : Array, newly_available_match 
 	var queue_items = match_queues.get_children()
 	if queue_items.size() != queues.size():
 		while match_queues.get_child_count() > 0:
-			match_queues.remove_child(match_queues.get_child(0))
+			var old_queue = match_queues.get_child(0)
+			match_queues.remove_child(old_queue)
+			old_queue.queue_free()
 		for queue_info in queues:
 			var new_queue = MatchQueueItemScene.instantiate()
 			match_queues.add_child(new_queue)
@@ -367,6 +410,7 @@ func _on_players_update(players, matches, queues : Array, newly_available_match 
 		var queue : MatchQueueItem = match_queues.get_child(i)
 		queue.initialize_queue(queue_info["id"], queue_info["name"], queue_info["match_available"],
 			MatchQueueItem.get_waiting_character_display(queue_info))
+		queue.set_enabled(not is_joining_match)
 
 	if visible and newly_available_match and not just_clicked_matchmake and MatchQueueItem.can_send_queue_notification():
 		$MatchAvailableAudio.play()
@@ -399,7 +443,10 @@ func _on_join_button_pressed():
 	update_buttons(true)
 
 func update_buttons(joining : bool):
+	is_joining_match = joining
 	start_ai_button.disabled = joining
+	if has_node("LoadReplayButton"):
+		$LoadReplayButton.disabled = joining
 	change_player_character_button.disabled = joining
 	room_select.editable = not joining
 	join_box.visible = not joining
@@ -430,7 +477,7 @@ func _on_queue_join_clicked(queue_id):
 	update_buttons(true)
 
 func _on_cancel_button_pressed():
-	NetworkManager.leave_room()
+	NetworkManager.leave_room(true)
 	update_buttons(false)
 	just_clicked_matchmake = false
 
